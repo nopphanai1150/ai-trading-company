@@ -5,8 +5,9 @@ from datetime import datetime, timedelta, timezone
 from src.agent_brain import AgentBrain, APIRateLimitGuard, BANGKOK_TZ, StrategyReview
 from src.market_fetcher import MarketAndNewsFetcher, compute_atr, compute_ema, compute_rsi
 from src.models import MarketSnapshot, NewsItem, TradeDecision
-from src.notifier import LineNotifier
+from src.notifier import LineNotifier, send_alert
 from src.risk_engine import RiskEngine
+from src.risk_manager import calculate_stop_loss, check_risk_limits
 from src.scheduler import TradingOrchestrator
 from src.storage import QdrantSkillStore, SQLiteStorage
 
@@ -50,7 +51,7 @@ def test_fee_and_tp_sl_and_verified_skill_promotion(tmp_path):
         res = engine.execute_decision(decision, snap, strategy)
         assert res.executed is True
         assert res.trade is not None
-        assert res.trade.fee_thb == 0.2
+        assert res.trade.fee_thb == round(res.trade.amount_thb * 0.001, 4)
 
         closed = engine.check_open_trades_tp_sl(current_price=103500.0)
         assert len(closed) == 1
@@ -313,3 +314,50 @@ def test_active_runner_switch_and_decision_logs(tmp_path):
     rows = storage._conn.execute("SELECT action, market_mood FROM decision_logs").fetchall()
     assert len(rows) == 1
     assert rows[0]["action"] == "รอดูจังหวะ (HOLD)"
+
+
+def test_risk_manager_kill_switch_and_cleanup_and_alerts(tmp_path, monkeypatch):
+    # 1. Stop loss calculation & risk limits
+    assert calculate_stop_loss(100000.0, "BUY", 2.0) == 98000.0
+    assert calculate_stop_loss(100000.0, "SELL", 2.0) == 102000.0
+
+    ok, capped, _ = check_risk_limits(balance_thb=1000.0, daily_pnl_thb=0.0, requested_amount_thb=250.0, initial_capital_thb=1000.0)
+    assert ok is True
+    assert capped == 100.0  # Capped at 10% of portfolio
+
+    halted, amt, reason = check_risk_limits(balance_thb=960.0, daily_pnl_thb=-35.0, requested_amount_thb=100.0, initial_capital_thb=1000.0)
+    assert halted is False
+    assert amt == 0.0
+    assert "KILL SWITCH" in reason
+
+    # 2. DB Auto-cleanup removes only HOLD logs older than 60 days
+    db_file = str(tmp_path / "test_cleanup.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    old_date = (datetime.now(timezone.utc) - timedelta(days=75)).isoformat()
+    recent_date = datetime.now(timezone.utc).isoformat()
+
+    storage._conn.execute(
+        "INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("old", "รอดูจังหวะ (HOLD)", "นิ่ง", "EMA", "old hold", old_date),
+    )
+    storage._conn.execute(
+        "INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("old_buy", "เปิดไม้ซื้อ (BUY)", "ขึ้น", "EMA", "old buy", old_date),
+    )
+    storage._conn.execute(
+        "INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ("new", "รอดูจังหวะ (HOLD)", "นิ่ง", "EMA", "new hold", recent_date),
+    )
+    storage._conn.commit()
+
+    deleted = storage.cleanup_old_hold_logs(days=60)
+    assert deleted == 1
+    remaining = [r["action"] for r in storage._conn.execute("SELECT action FROM decision_logs").fetchall()]
+    assert "เปิดไม้ซื้อ (BUY)" in remaining
+    assert len(remaining) == 2
+
+    # 3. send_alert in dry_run mode
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    assert send_alert("Test alert", level="INFO") is True

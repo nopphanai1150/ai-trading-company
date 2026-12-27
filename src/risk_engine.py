@@ -6,6 +6,8 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING
 
 from src.models import MarketSnapshot, Strategy, Trade, TradeDecision
+from src.notifier import send_alert
+from src.risk_manager import DEFAULT_STOP_LOSS_PCT, calculate_stop_loss, check_risk_limits
 from src.storage import QdrantSkillStore, StorageBackend
 
 if TYPE_CHECKING:
@@ -94,20 +96,25 @@ class RiskEngine:
                 )
 
         agent = self.storage.get_active_agent()
-        if decision.amount_thb > agent.balance_thb:
-            return RiskActionResult(
-                executed=False,
-                message=f"Rejected: Order {decision.amount_thb:.2f} THB exceeds balance {agent.balance_thb:.2f} THB.",
-            )
+        daily_pnl = float(self.storage.get_today_trades_summary().get("pnl_today", 0.0))
+        allowed, safe_amount, limit_reason = check_risk_limits(
+            balance_thb=agent.balance_thb,
+            daily_pnl_thb=daily_pnl,
+            requested_amount_thb=decision.amount_thb,
+            initial_capital_thb=self.initial_capital_thb,
+        )
+        if not allowed:
+            send_alert(limit_reason, level="WARNING")
+            return RiskActionResult(executed=False, message=limit_reason)
 
-        safe_amount = round(min(decision.amount_thb, agent.balance_thb * 0.30), 2)
         entry_fee = round(safe_amount * FEE_RATE, 4)
-
         if agent.balance_thb < safe_amount + entry_fee:
             return RiskActionResult(executed=False, message="Rejected: Insufficient balance to cover trade + 0.1% fee.")
 
         slip_mult = (1.0 + self.slippage_rate) if decision.action == "BUY" else (1.0 - self.slippage_rate)
         effective_entry_price = round(snapshot.price_usdt * slip_mult, 2)
+        sl_pct = decision.stop_loss_pct if decision.stop_loss_pct > 0 else DEFAULT_STOP_LOSS_PCT
+        sl_price = calculate_stop_loss(effective_entry_price, decision.action, sl_pct)
 
         self.storage.update_agent_balance(agent.id, agent.balance_thb - safe_amount - entry_fee)
         trade = self.storage.create_trade(
@@ -118,8 +125,13 @@ class RiskEngine:
             entry_price=effective_entry_price,
             amount_thb=safe_amount,
             fee_thb=entry_fee,
-            stop_loss_pct=decision.stop_loss_pct,
+            stop_loss_pct=sl_pct,
             take_profit_pct=decision.take_profit_pct,
+        )
+        send_alert(
+            f"เปิดออเดอร์ {trade.side} #{trade.id} ({snapshot.symbol}) @ {effective_entry_price:,.2f} USDT | "
+            f"{safe_amount:.2f} THB | SL={sl_price:,.2f}",
+            level="INFO",
         )
         return RiskActionResult(
             executed=True,
@@ -212,7 +224,11 @@ class RiskEngine:
                 news_snapshot=news_snapshot,
             )
 
-        logger.info("Closed Trade #%s (%s) @ %.2f | PnL: %.2f THB", trade.id, trigger, exit_price, net_pnl)
+        logger.info("Closed Trade #%s (%s) @ %.2f | PnL: %.2f THB", trade.id, trigger, effective_exit_price, net_pnl)
+        send_alert(
+            f"ปิดออเดอร์ {trade.side} #{trade.id} ({trigger}) @ {effective_exit_price:,.2f} USDT | PnL: {net_pnl:+,.2f} THB",
+            level="SUCCESS" if net_pnl >= 0 else "WARNING",
+        )
         return closed
 
     def _update_strategy_after_trade(

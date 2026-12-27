@@ -1,11 +1,60 @@
 from __future__ import annotations
 
 import logging
+import os
+
 import requests
 
 logger = logging.getLogger(__name__)
 
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
+
+
+def send_alert(message: str, level: str = "INFO") -> bool:
+    """
+    Sends an alert to Discord Webhook and/or Telegram Bot if configured via env vars.
+    Never raises on network/config errors so trading loop stays resilient.
+    """
+    level_upper = level.upper()
+    prefix = {"ERROR": "🚨 [ERROR]", "WARNING": "⚠️ [WARNING]", "SUCCESS": "✅ [SUCCESS]"}.get(
+        level_upper, "ℹ️ [INFO]"
+    )
+    formatted = f"{prefix} {message}"
+
+    discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
+    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    dry_run = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+
+    if dry_run and not (discord_url or (tg_token and tg_chat_id)):
+        logger.info("[ALERT MOCK] %s", formatted)
+        return True
+
+    sent_any = False
+    if discord_url:
+        try:
+            resp = requests.post(discord_url, json={"content": formatted[:1950]}, timeout=8)
+            resp.raise_for_status()
+            sent_any = True
+        except Exception as exc:
+            logger.warning("Discord alert failed: %s", exc)
+
+    if tg_token and tg_chat_id:
+        try:
+            resp = requests.post(
+                f"https://api.telegram.org/bot{tg_token}/sendMessage",
+                json={"chat_id": tg_chat_id, "text": formatted[:4000]},
+                timeout=8,
+            )
+            resp.raise_for_status()
+            sent_any = True
+        except Exception as exc:
+            logger.warning("Telegram alert failed: %s", exc)
+
+    if not discord_url and not (tg_token and tg_chat_id):
+        logger.debug("No Discord/Telegram alert channel configured; logged locally: %s", formatted)
+
+    return sent_any
 
 
 class LineNotifier:

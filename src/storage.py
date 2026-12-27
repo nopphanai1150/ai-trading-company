@@ -44,6 +44,7 @@ class StorageBackend(Protocol):
     def get_active_runner(self) -> str: ...
     def get_active_runner_info(self) -> tuple[str, datetime | None]: ...
     def set_active_runner(self, mode: str) -> None: ...
+    def cleanup_old_hold_logs(self, days: int = 60) -> int: ...
 
 
 class PostgresStorage:
@@ -438,6 +439,20 @@ class PostgresStorage:
             )
             conn.commit()
 
+    def cleanup_old_hold_logs(self, days: int = 60) -> int:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM decision_logs
+                WHERE POSITION('HOLD' IN action) > 0
+                  AND created_at < NOW() - (%s * INTERVAL '1 day')
+                """,
+                (days,),
+            )
+            deleted = cur.rowcount
+            conn.commit()
+            return int(deleted or 0)
+
     @staticmethod
     def _row_to_strategy(row: dict[str, Any]) -> Strategy:
         rules = row["json_rules"]
@@ -823,6 +838,16 @@ class SQLiteStorage:
             (clean, now),
         )
         self._conn.commit()
+
+    def cleanup_old_hold_logs(self, days: int = 60) -> int:
+        from datetime import timedelta
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        cur = self._conn.execute(
+            "DELETE FROM decision_logs WHERE instr(action, 'HOLD') > 0 AND created_at < ?",
+            (cutoff,),
+        )
+        self._conn.commit()
+        return int(cur.rowcount or 0)
 
     @staticmethod
     def _row_to_strategy(row: sqlite3.Row) -> Strategy:

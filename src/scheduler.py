@@ -9,7 +9,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from src.agent_brain import AgentBrain
 from src.market_fetcher import MarketAndNewsFetcher
-from src.notifier import LineNotifier
+from src.notifier import LineNotifier, send_alert
 from src.risk_engine import RiskEngine
 from src.storage import QdrantSkillStore, StorageBackend
 
@@ -53,6 +53,14 @@ class TradingOrchestrator:
 
     def analyze_and_trade_job(self) -> str:
         """Runs every 4 hours. Fetches market/news, consults Gemini Brain, validates via Risk Engine."""
+        try:
+            return self._run_analyze_and_trade()
+        except Exception as exc:
+            logger.exception("Trading cycle error: %s", exc)
+            send_alert(f"Trading cycle error: {exc}", level="ERROR")
+            raise
+
+    def _run_analyze_and_trade(self) -> str:
         breached, dd_pct = self.risk_engine.is_monthly_drawdown_breached()
         if breached:
             msg = f"Monthly Max Drawdown breached ({dd_pct:.2f}%). Skipping AI analysis for this month."
@@ -126,6 +134,13 @@ class TradingOrchestrator:
             self.brain.rate_guard.quota_label(),
             decision.reason,
             result.message,
+        )
+        deleted_logs = self.storage.cleanup_old_hold_logs(days=60)
+        if deleted_logs > 0:
+            logger.info("Auto-cleanup removed %d old HOLD log(s) (>60 days).", deleted_logs)
+        send_alert(
+            f"สรุปรอบวิเคราะห์: {decision.action} ({decision.market_regime}) | {result.message}",
+            level="INFO",
         )
         return result.message
 
