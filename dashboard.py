@@ -276,6 +276,28 @@ section[data-testid="stSidebar"] {
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
 
+def _to_bkk_series(series: pd.Series) -> pd.Series:
+    """Safely converts string or datetime64[us, UTC] series to Asia/Bangkok timezone."""
+    dt = pd.to_datetime(series, errors="coerce", utc=True)
+    return dt.dt.tz_convert(THAI_TZ)
+
+
+def _filter_and_sort_by_bkk_date(
+    df: pd.DataFrame,
+    time_col: str,
+    selected_date: Any,
+    show_all: bool,
+) -> pd.DataFrame:
+    if df.empty or time_col not in df.columns:
+        return df
+    bkk_dt = _to_bkk_series(df[time_col])
+    work = df.assign(_bkk_sort_dt=bkk_dt)
+    if not show_all and selected_date is not None:
+        work = work[work["_bkk_sort_dt"].dt.date == selected_date]
+    work = work.sort_values(by="_bkk_sort_dt", ascending=False, na_position="last")
+    return work.drop(columns=["_bkk_sort_dt"])
+
+
 def _to_thai_time(val: Any) -> str:
     if val is None or (isinstance(val, float) and pd.isna(val)) or str(val).strip() == "":
         return "-"
@@ -474,7 +496,12 @@ def _badge_class(status: str) -> str:
     }.get(status, "badge-testing")
 
 
-def _render_dashboard(db_path: str, database_url: str = "") -> None:
+def _render_dashboard(
+    db_path: str,
+    database_url: str = "",
+    selected_date: Any = None,
+    show_all_dates: bool = False,
+) -> None:
     try:
         data = _load_data(db_path, database_url=database_url)
     except FileNotFoundError as exc:
@@ -583,26 +610,34 @@ def _render_dashboard(db_path: str, database_url: str = "") -> None:
         unsafe_allow_html=True,
     )
 
-    # 2. Equity Curve
+    # 2. Equity Curve (always uses full closed history)
     _render_equity_curve(closed_df)
 
+    # Filter & sort display tables/cards (newest first, Bangkok TZ)
+    display_open_df = _filter_and_sort_by_bkk_date(open_df, "opened_at", selected_date, show_all_dates)
+    display_closed_df = _filter_and_sort_by_bkk_date(closed_df, "closed_at", selected_date, show_all_dates)
+    journal_time_col = "created_at" if (not journal_df.empty and "created_at" in journal_df.columns) else "timestamp"
+    display_journal_df = _filter_and_sort_by_bkk_date(journal_df, journal_time_col, selected_date, show_all_dates)
+    display_lessons_df = _filter_and_sort_by_bkk_date(lessons_df, "created_at", selected_date, show_all_dates)
+    filter_note = "แสดงทั้งหมด (ทุกวัน)" if show_all_dates else f"แสดงเฉพาะวันที่ {selected_date.strftime('%d/%m/%Y')} (เวลาไทย)"
+
     # 3. Trades (OPEN / CLOSED)
-    st.markdown('<div class="section-title">📋 รายการเทรด</div>', unsafe_allow_html=True)
+    st.markdown(f'<div class="section-title">📋 รายการเทรด · <span style="font-size:0.85rem;color:#94A3B8;font-weight:400;">{filter_note}</span></div>', unsafe_allow_html=True)
     tab_open, tab_closed = st.tabs([
-        f"🟢 ออเดอร์ที่เปิดอยู่ ({len(open_df)})",
-        f"📜 ประวัติการเทรดที่ปิดแล้ว ({len(closed_df)})",
+        f"🟢 ออเดอร์ที่เปิดอยู่ ({len(display_open_df)})",
+        f"📜 ประวัติการเทรดที่ปิดแล้ว ({len(display_closed_df)})",
     ])
     with tab_open:
-        if open_df.empty:
-            st.info("ยังไม่มีออเดอร์ที่เปิดอยู่ — บอทถือเงินสดปลอดภัย 100%")
+        if display_open_df.empty:
+            st.info("ไม่มีออเดอร์ที่เปิดอยู่ในช่วงเวลาที่เลือก — บอทถือเงินสดปลอดภัย")
         else:
-            st.dataframe(_format_trades_table(open_df, is_closed=False), width="stretch", hide_index=True)
+            st.dataframe(_format_trades_table(display_open_df, is_closed=False), width="stretch", hide_index=True)
 
     with tab_closed:
-        if closed_df.empty:
-            st.info("ยังไม่มีประวัติการเทรดที่ปิดแล้ว")
+        if display_closed_df.empty:
+            st.info("ไม่มีประวัติการเทรดที่ปิดแล้วในช่วงเวลาที่เลือก")
         else:
-            st.dataframe(_format_trades_table(closed_df, is_closed=True), width="stretch", hide_index=True)
+            st.dataframe(_format_trades_table(display_closed_df, is_closed=True), width="stretch", hide_index=True)
 
     # 3. Strategy Summary Cards
     st.markdown('<div class="section-title">🧠 การ์ดสรุปกลยุทธ์ของ AI</div>', unsafe_allow_html=True)
@@ -643,11 +678,11 @@ def _render_dashboard(db_path: str, database_url: str = "") -> None:
                 st.markdown(card_html, unsafe_allow_html=True)
 
     # 5. AI Trade Journal
-    st.markdown('<div class="section-title">📖 บันทึกความคิด AI (Trade Journal)</div>', unsafe_allow_html=True)
-    if journal_df.empty:
-        st.info("ยังไม่มีบันทึกความคิดของ AI — จะเริ่มบันทึกอัตโนมัติในรอบวิเคราะห์ถัดไป")
+    st.markdown(f'<div class="section-title">📖 บันทึกความคิด AI (Trade Journal) · <span style="font-size:0.85rem;color:#94A3B8;font-weight:400;">{filter_note}</span></div>', unsafe_allow_html=True)
+    if display_journal_df.empty:
+        st.info("ไม่มีบันทึกความคิดของ AI ในวันที่เลือก — ลองเปิดดู 'แสดงทั้งหมด' ที่แถบซ้ายได้ครับ")
     else:
-        for _, entry in journal_df.iterrows():
+        for _, entry in display_journal_df.iterrows():
             action_str = str(entry["action"])
             if "BUY" in action_str:
                 cls_name = "journal-buy"
@@ -687,13 +722,13 @@ def _render_dashboard(db_path: str, database_url: str = "") -> None:
 
     # 6. Failure Lessons
     st.markdown('<div class="section-title">📕 บทเรียนที่ AI จำไว้</div>', unsafe_allow_html=True)
-    if lessons_df.empty:
+    if display_lessons_df.empty:
         st.markdown(
-            '<div class="lesson-box-ok">✅ ยังไม่มีประวัติแพ้ติดกัน — AI กำลังเล่นอย่างระมัดระวัง</div>',
+            '<div class="lesson-box-ok">✅ ยังไม่มีประวัติแพ้ติดกันในช่วงเวลาที่เลือก — AI กำลังเล่นอย่างระมัดระวัง</div>',
             unsafe_allow_html=True,
         )
     else:
-        for _, lesson in lessons_df.iterrows():
+        for _, lesson in display_lessons_df.iterrows():
             when_th = _to_thai_time(lesson["created_at"])
             reason = html.escape(str(lesson["reason_failed"]))
             st.markdown(
@@ -729,6 +764,15 @@ with st.sidebar:
     st.caption(f"อัปเดตล่าสุด: {last_updated_th}")
     st.divider()
 
+    st.subheader("📅 ตัวกรองประวัติ (เวลาไทย)")
+    show_all_dates = st.checkbox("ดูข้อมูลทั้งหมด (ทุกวัน)", value=False)
+    selected_date = st.date_input(
+        "เลือกวันที่",
+        value=datetime.now(THAI_TZ).date(),
+        disabled=show_all_dates,
+    )
+    st.divider()
+
     auto_refresh = st.toggle("🔄 รีเฟรชอัตโนมัติทุก 30 วินาที", value=True)
     if st.button("🔃 รีเฟรชข้อมูลตอนนี้", width="stretch"):
         st.rerun()
@@ -742,8 +786,8 @@ _render_tradingview_widget()
 if auto_refresh:
     @st.fragment(run_every=30)
     def _live_panel() -> None:
-        _render_dashboard(db_input, DATABASE_URL)
+        _render_dashboard(db_input, DATABASE_URL, selected_date=selected_date, show_all_dates=show_all_dates)
 
     _live_panel()
 else:
-    _render_dashboard(db_input, DATABASE_URL)
+    _render_dashboard(db_input, DATABASE_URL, selected_date=selected_date, show_all_dates=show_all_dates)
