@@ -41,21 +41,121 @@ class StorageBackend(Protocol):
     def add_failure_lesson(self, strategy_id: int | None, market_context: dict[str, Any], news_snapshot: str, reason_failed: str) -> FailureLesson: ...
     def get_recent_failure_reasons(self, limit: int = 5) -> list[str]: ...
     def add_decision_log(self, action: str, market_mood: str, technique_used: str, reasoning_human: str, pnl_thb: float | None = None) -> None: ...
+    def get_active_runner(self) -> str: ...
+    def get_active_runner_info(self) -> tuple[str, datetime | None]: ...
+    def set_active_runner(self, mode: str) -> None: ...
 
 
 class PostgresStorage:
-    """PostgreSQL repository matching init.sql."""
+    """PostgreSQL / Supabase repository with automatic schema initialization."""
 
-    def __init__(self, dsn: str) -> None:
+    def __init__(self, dsn: str, initial_capital_thb: float = 1000.0) -> None:
         import psycopg
         from psycopg.rows import dict_row
 
         self._psycopg = psycopg
         self._dict_row = dict_row
         self.dsn = dsn
+        self._init_schema(initial_capital_thb)
 
     def _conn(self):
         return self._psycopg.connect(self.dsn, row_factory=self._dict_row)
+
+    def _init_schema(self, initial_capital_thb: float) -> None:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                f"""
+                CREATE TABLE IF NOT EXISTS agents (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(100) NOT NULL,
+                    generation INT NOT NULL DEFAULT 0,
+                    parent_id INT REFERENCES agents(id) ON DELETE SET NULL,
+                    balance_thb NUMERIC(14, 2) NOT NULL DEFAULT {initial_capital_thb:.2f},
+                    status VARCHAR(32) NOT NULL DEFAULT 'ACTIVE',
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS strategies (
+                    id SERIAL PRIMARY KEY,
+                    name VARCHAR(150) NOT NULL,
+                    market_regime VARCHAR(32) NOT NULL,
+                    json_rules JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    wins INT NOT NULL DEFAULT 0,
+                    losses INT NOT NULL DEFAULT 0,
+                    consecutive_losses INT NOT NULL DEFAULT 0,
+                    net_pnl NUMERIC(14, 2) NOT NULL DEFAULT 0.00,
+                    status VARCHAR(32) NOT NULL DEFAULT 'TESTING',
+                    cooldown_until TIMESTAMP WITH TIME ZONE,
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS trades (
+                    id SERIAL PRIMARY KEY,
+                    agent_id INT NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                    strategy_id INT REFERENCES strategies(id) ON DELETE SET NULL,
+                    symbol VARCHAR(20) NOT NULL DEFAULT 'BTCUSDT',
+                    side VARCHAR(10) NOT NULL,
+                    entry_price NUMERIC(18, 8) NOT NULL,
+                    exit_price NUMERIC(18, 8),
+                    amount_thb NUMERIC(14, 2) NOT NULL,
+                    fee_thb NUMERIC(14, 4) NOT NULL DEFAULT 0.0000,
+                    pnl_thb NUMERIC(14, 2),
+                    stop_loss_pct NUMERIC(6, 3) NOT NULL DEFAULT 2.000,
+                    take_profit_pct NUMERIC(6, 3) NOT NULL DEFAULT 4.000,
+                    status VARCHAR(16) NOT NULL DEFAULT 'OPEN',
+                    opened_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+                    closed_at TIMESTAMP WITH TIME ZONE
+                );
+                CREATE TABLE IF NOT EXISTS failure_lessons (
+                    id SERIAL PRIMARY KEY,
+                    strategy_id INT REFERENCES strategies(id) ON DELETE CASCADE,
+                    market_context JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+                    news_snapshot TEXT NOT NULL DEFAULT '',
+                    reason_failed TEXT NOT NULL,
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS decision_logs (
+                    id SERIAL PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    action VARCHAR(64) NOT NULL,
+                    market_mood TEXT NOT NULL DEFAULT '',
+                    technique_used TEXT NOT NULL DEFAULT '',
+                    reasoning_human TEXT NOT NULL DEFAULT '',
+                    pnl_thb NUMERIC(14, 2),
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS bot_settings (
+                    key VARCHAR(64) PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                """
+            )
+            cur.execute("SELECT COUNT(*) AS cnt FROM agents")
+            if cur.fetchone()["cnt"] == 0:
+                cur.execute(
+                    "INSERT INTO agents (name, generation, parent_id, balance_thb, status) VALUES (%s, %s, %s, %s, %s)",
+                    ("Gen-0 Survivor", 0, None, initial_capital_thb, "ACTIVE"),
+                )
+            cur.execute("SELECT COUNT(*) AS cnt FROM strategies")
+            if cur.fetchone()["cnt"] == 0:
+                cur.execute(
+                    "INSERT INTO strategies (name, market_regime, json_rules, status) VALUES (%s, %s, %s::jsonb, %s)",
+                    (
+                        "Gen-0 Conservative Momentum",
+                        "SIDEWAYS",
+                        json.dumps({"max_position_pct": 0.25, "default_sl_pct": 1.5, "default_tp_pct": 3.0}),
+                        "TESTING",
+                    ),
+                )
+            cur.execute(
+                """
+                INSERT INTO bot_settings (key, value)
+                VALUES ('active_runner', 'server')
+                ON CONFLICT (key) DO NOTHING
+                """
+            )
+            conn.commit()
 
     def get_active_agent(self) -> Agent:
         with self._conn() as conn, conn.cursor() as cur:
@@ -310,6 +410,34 @@ class PostgresStorage:
             )
             conn.commit()
 
+    def get_active_runner(self) -> str:
+        mode, _ = self.get_active_runner_info()
+        return mode
+
+    def get_active_runner_info(self) -> tuple[str, datetime | None]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT value, updated_at FROM bot_settings WHERE key = 'active_runner'")
+            row = cur.fetchone()
+            if not row:
+                return "server", None
+            val = str(row["value"]).strip().lower()
+            return (val if val in ("local", "server") else "server"), _parse_dt(row["updated_at"])
+
+    def set_active_runner(self, mode: str) -> None:
+        clean = mode.strip().lower()
+        if clean not in ("local", "server"):
+            raise ValueError("active_runner must be 'local' or 'server'")
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO bot_settings (key, value, updated_at)
+                VALUES ('active_runner', %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+                """,
+                (clean,),
+            )
+            conn.commit()
+
     @staticmethod
     def _row_to_strategy(row: dict[str, Any]) -> Strategy:
         rules = row["json_rules"]
@@ -421,9 +549,18 @@ class SQLiteStorage:
                 pnl_thb REAL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS bot_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         now = datetime.now(timezone.utc).isoformat()
+        cur.execute(
+            "INSERT OR IGNORE INTO bot_settings (key, value, updated_at) VALUES ('active_runner', 'server', ?)",
+            (now,),
+        )
         if cur.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 0:
             cur.execute(
                 "INSERT INTO agents (name, generation, parent_id, balance_thb, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -443,6 +580,7 @@ class SQLiteStorage:
             )
         self._conn.commit()
 
+
     def get_active_agent(self) -> Agent:
         row = self._conn.execute("SELECT * FROM agents WHERE status = 'ACTIVE' ORDER BY id ASC LIMIT 1").fetchone()
         return Agent(row["id"], row["name"], row["generation"], row["parent_id"], float(row["balance_thb"]), row["status"])
@@ -454,6 +592,7 @@ class SQLiteStorage:
             (round(new_balance_thb, 2), now, agent_id),
         )
         self._conn.commit()
+
 
     def get_strategy_for_regime(self, regime: MarketRegime) -> Strategy | None:
         row = self._conn.execute(
@@ -487,6 +626,7 @@ class SQLiteStorage:
             (name, market_regime, json.dumps(json_rules), status, now, now),
         )
         self._conn.commit()
+
         return self.get_strategy(cur.lastrowid)  # type: ignore[return-value]
 
     def update_strategy_stats(
@@ -511,6 +651,7 @@ class SQLiteStorage:
         )
         self._conn.commit()
 
+
     def update_strategy_rules(self, strategy_id: int, json_rules: dict[str, Any]) -> None:
         now = datetime.now(timezone.utc).isoformat()
         self._conn.execute(
@@ -519,6 +660,7 @@ class SQLiteStorage:
         )
         self._conn.commit()
 
+
     def archive_weekly_strategies(self, exclude_id: int) -> int:
         now = datetime.now(timezone.utc).isoformat()
         cur = self._conn.execute(
@@ -526,6 +668,7 @@ class SQLiteStorage:
             (now, exclude_id),
         )
         self._conn.commit()
+
         return cur.rowcount
 
     def list_active_week_strategies(self) -> list[Strategy]:
@@ -555,6 +698,7 @@ class SQLiteStorage:
             (agent_id, strategy_id, symbol, side, entry_price, round(amount_thb, 2), round(fee_thb, 4), stop_loss_pct, take_profit_pct, now),
         )
         self._conn.commit()
+
         row = self._conn.execute("SELECT * FROM trades WHERE id = ?", (cur.lastrowid,)).fetchone()
         return self._row_to_trade(row)
 
@@ -573,6 +717,7 @@ class SQLiteStorage:
             (exit_price, round(fee_thb, 4), round(pnl_thb, 2), now, trade_id),
         )
         self._conn.commit()
+
         row = self._conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
         return self._row_to_trade(row)
 
@@ -610,6 +755,7 @@ class SQLiteStorage:
             (strategy_id, json.dumps(market_context), news_snapshot, reason_failed, now),
         )
         self._conn.commit()
+
         return FailureLesson(
             id=cur.lastrowid or 0,
             strategy_id=strategy_id,
@@ -648,6 +794,33 @@ class SQLiteStorage:
                 round(pnl_thb, 2) if pnl_thb is not None else None,
                 now_utc.isoformat(),
             ),
+        )
+        self._conn.commit()
+
+
+    def get_active_runner(self) -> str:
+        mode, _ = self.get_active_runner_info()
+        return mode
+
+    def get_active_runner_info(self) -> tuple[str, datetime | None]:
+        row = self._conn.execute("SELECT value, updated_at FROM bot_settings WHERE key = 'active_runner'").fetchone()
+        if not row:
+            return "server", None
+        val = str(row["value"]).strip().lower()
+        return (val if val in ("local", "server") else "server"), _parse_dt(row["updated_at"])
+
+    def set_active_runner(self, mode: str) -> None:
+        clean = mode.strip().lower()
+        if clean not in ("local", "server"):
+            raise ValueError("active_runner must be 'local' or 'server'")
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            INSERT INTO bot_settings (key, value, updated_at)
+            VALUES ('active_runner', ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+            """,
+            (clean, now),
         )
         self._conn.commit()
 

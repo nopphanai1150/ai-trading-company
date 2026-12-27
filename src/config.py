@@ -25,6 +25,8 @@ class Settings:
     qdrant_host: str
     qdrant_port: int
     qdrant_collection: str
+    database_url: str
+    runner_mode: str
     dry_run: bool
     cooldown_hours: int
     max_ai_calls_per_day: int
@@ -68,6 +70,8 @@ def load_settings(
         qdrant_host=os.getenv("QDRANT_HOST", "localhost").strip(),
         qdrant_port=int(os.getenv("QDRANT_PORT", "6333")),
         qdrant_collection=os.getenv("QDRANT_COLLECTION", "verified_skills").strip(),
+        database_url=os.getenv("DATABASE_URL", "").strip(),
+        runner_mode=os.getenv("RUNNER_MODE", "local").strip().lower(),
         dry_run=dry_run_env if force_dry_run is None else force_dry_run,
         cooldown_hours=cooldown_hours,
         max_ai_calls_per_day=int(os.getenv("MAX_AI_CALLS_PER_DAY", "10")),

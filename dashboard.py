@@ -19,6 +19,16 @@ load_dotenv()
 DB_PATH = os.getenv("SQLITE_PATH", "dry_run_trading.db").strip()
 INITIAL_CAPITAL_THB = float(os.getenv("INITIAL_CAPITAL_THB", "1000"))
 THAI_TZ = timezone(timedelta(hours=7))
+
+
+def _get_database_url() -> str:
+    env_url = os.getenv("DATABASE_URL", "").strip()
+    if env_url:
+        return env_url
+    try:
+        return str(st.secrets.get("DATABASE_URL", "")).strip()
+    except Exception:
+        return ""
 THAI_MONTHS = (
     "",
     "ม.ค.",
@@ -287,7 +297,21 @@ def _connect_readonly(db_path: str) -> sqlite3.Connection:
     return sqlite3.connect(uri, uri=True, check_same_thread=False)
 
 
-def _load_data(db_path: str) -> dict[str, pd.DataFrame]:
+def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
+    if database_url:
+        import psycopg
+
+        with psycopg.connect(database_url) as conn:
+            agents = pd.read_sql_query("SELECT * FROM agents ORDER BY id ASC", conn)
+            strategies = pd.read_sql_query("SELECT * FROM strategies ORDER BY id DESC", conn)
+            trades = pd.read_sql_query("SELECT * FROM trades ORDER BY id DESC", conn)
+            lessons = pd.read_sql_query("SELECT * FROM failure_lessons ORDER BY id DESC", conn)
+            try:
+                journal = pd.read_sql_query("SELECT * FROM decision_logs ORDER BY id DESC LIMIT 30", conn)
+            except Exception:
+                journal = pd.DataFrame()
+        return {"agents": agents, "strategies": strategies, "trades": trades, "lessons": lessons, "journal": journal}
+
     with _connect_readonly(db_path) as conn:
         agents = pd.read_sql_query("SELECT * FROM agents ORDER BY id ASC", conn)
         strategies = pd.read_sql_query("SELECT * FROM strategies ORDER BY id DESC", conn)
@@ -298,6 +322,39 @@ def _load_data(db_path: str) -> dict[str, pd.DataFrame]:
         except Exception:
             journal = pd.DataFrame()
     return {"agents": agents, "strategies": strategies, "trades": trades, "lessons": lessons, "journal": journal}
+
+
+def _get_runner_status(db_path: str, database_url: str = "") -> tuple[str, str]:
+    try:
+        if database_url:
+            from src.storage import PostgresStorage
+
+            store = PostgresStorage(database_url, initial_capital_thb=INITIAL_CAPITAL_THB)
+            mode, updated = store.get_active_runner_info()
+            return mode, _to_thai_time(updated)
+
+        abs_path = Path(db_path).resolve()
+        if not abs_path.exists():
+            return "server", "-"
+        with _connect_readonly(db_path) as conn:
+            row = conn.execute("SELECT value, updated_at FROM bot_settings WHERE key = 'active_runner'").fetchone()
+            if row:
+                return str(row[0]).strip().lower(), _to_thai_time(row[1])
+    except Exception:
+        pass
+    return "server", "-"
+
+
+def _set_runner_status(mode: str, db_path: str, database_url: str = "") -> None:
+    if database_url:
+        from src.storage import PostgresStorage
+
+        PostgresStorage(database_url, initial_capital_thb=INITIAL_CAPITAL_THB).set_active_runner(mode)
+        return
+
+    from src.storage import SQLiteStorage
+
+    SQLiteStorage(db_path=db_path, initial_capital_thb=INITIAL_CAPITAL_THB).set_active_runner(mode)
 
 
 def _format_trades_table(df: pd.DataFrame, is_closed: bool) -> pd.DataFrame:
@@ -415,9 +472,9 @@ def _badge_class(status: str) -> str:
     }.get(status, "badge-testing")
 
 
-def _render_dashboard(db_path: str) -> None:
+def _render_dashboard(db_path: str, database_url: str = "") -> None:
     try:
-        data = _load_data(db_path)
+        data = _load_data(db_path, database_url=database_url)
     except FileNotFoundError as exc:
         st.error(str(exc))
         st.info("กรุณารัน `python main.py once --sqlite` หรือ `python main.py run --sqlite` เพื่อสร้างฐานข้อมูลก่อนครับ")
@@ -643,23 +700,48 @@ def _render_dashboard(db_path: str) -> None:
             )
 
 
+DATABASE_URL = _get_database_url()
+
 with st.sidebar:
-    st.header("🎛️ ควบคุมหน้าจอ")
+    st.header("🎛️ สวิตช์ควบคุมบอท")
+    current_mode, last_updated_th = _get_runner_status(DB_PATH, DATABASE_URL)
+    runner_options = {
+        "local": "🖥️ รันบนเครื่อง (Local)",
+        "server": "☁️ รันบน Server (GitHub Actions)",
+    }
+    selected_label = st.radio(
+        "เลือกเครื่องที่อนุญาตให้เทรด (กันชนกัน):",
+        options=list(runner_options.values()),
+        index=0 if current_mode == "local" else 1,
+    )
+    selected_mode = "local" if selected_label == runner_options["local"] else "server"
+    if selected_mode != current_mode:
+        try:
+            _set_runner_status(selected_mode, DB_PATH, DATABASE_URL)
+            st.success(f"สลับเป็น {selected_label} แล้ว!")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"อัปเดตสถานะไม่สำเร็จ: {exc}")
+
+    st.caption(f"สถานะปัจจุบัน: **{runner_options.get(current_mode, current_mode)}**")
+    st.caption(f"อัปเดตล่าสุด: {last_updated_th}")
+    st.divider()
+
     auto_refresh = st.toggle("🔄 รีเฟรชอัตโนมัติทุก 30 วินาที", value=True)
     if st.button("🔃 รีเฟรชข้อมูลตอนนี้", width="stretch"):
         st.rerun()
 
     with st.expander("⚙️ ตั้งค่าการเชื่อมต่อ (ขั้นสูง)", expanded=False):
-        db_input = st.text_input("ที่อยู่ไฟล์ฐานข้อมูล", value=DB_PATH)
-        st.caption("เชื่อมต่อแบบอ่านอย่างเดียว (Read-Only) ไม่รบกวนการทำงานของบอท")
+        db_input = st.text_input("ที่อยู่ไฟล์ SQLite (กรณีไม่ใช้ Supabase)", value=DB_PATH)
+        st.caption("โหมด Supabase" if DATABASE_URL else "โหมด SQLite Read-Only")
 
 _render_tradingview_widget()
 
 if auto_refresh:
     @st.fragment(run_every=30)
     def _live_panel() -> None:
-        _render_dashboard(db_input)
+        _render_dashboard(db_input, DATABASE_URL)
 
     _live_panel()
 else:
-    _render_dashboard(db_input)
+    _render_dashboard(db_input, DATABASE_URL)

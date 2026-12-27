@@ -68,6 +68,16 @@ CREATE TABLE IF NOT EXISTS decision_logs (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS bot_settings (
+    key VARCHAR(64) PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO bot_settings (key, value)
+VALUES ('active_runner', 'server')
+ON CONFLICT (key) DO NOTHING;
+
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);
 CREATE INDEX IF NOT EXISTS idx_trades_opened_at ON trades(opened_at);
 CREATE INDEX IF NOT EXISTS idx_strategies_status ON strategies(status);

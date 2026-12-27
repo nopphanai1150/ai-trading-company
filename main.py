@@ -19,9 +19,11 @@ def build_orchestrator(force_mock: bool = False, force_sqlite: bool = False) -> 
     storage: StorageBackend
     if settings.use_sqlite:
         storage = SQLiteStorage(db_path=settings.sqlite_path, initial_capital_thb=settings.initial_capital_thb)
+    elif settings.database_url:
+        storage = PostgresStorage(settings.database_url, initial_capital_thb=settings.initial_capital_thb)
     else:
         try:
-            storage = PostgresStorage(settings.postgres_dsn)
+            storage = PostgresStorage(settings.postgres_dsn, initial_capital_thb=settings.initial_capital_thb)
             storage.get_active_agent()
         except Exception as exc:
             if settings.dry_run:
@@ -86,10 +88,26 @@ def main() -> int:
         help="Action to execute",
     )
     parser.add_argument("--mock", action="store_true", help="Force Mock/Dry-run mode without external APIs")
-    parser.add_argument("--sqlite", action="store_true", help="Use local SQLite instead of PostgreSQL")
+    parser.add_argument("--sqlite", action="store_true", help="Use local SQLite instead of PostgreSQL/Supabase")
+    parser.add_argument(
+        "--mode",
+        choices=["local", "server"],
+        default=None,
+        help="Runner mode ('local' or 'server'); defaults to RUNNER_MODE env var",
+    )
     args = parser.parse_args()
 
+    settings = load_settings(force_dry_run=True if args.mock else None, force_sqlite=args.sqlite)
+    runner_mode = args.mode or (settings.runner_mode if settings.runner_mode in ("local", "server") else "local")
+
     orchestrator = build_orchestrator(force_mock=args.mock, force_sqlite=args.sqlite)
+
+    active_runner = orchestrator.storage.get_active_runner()
+    if active_runner != runner_mode:
+        msg = f"Skipped: active_runner is {active_runner}"
+        logging.info("%s (current runner=%s). Exiting cleanly.", msg, runner_mode)
+        print(msg)
+        return 0
 
     if args.command == "run":
         start_scheduler(orchestrator)

@@ -292,3 +292,24 @@ def test_technical_indicators_and_slippage_simulation(tmp_path):
     closed = engine.check_open_trades_tp_sl(current_price=104000.0)
     assert len(closed) == 1
     assert closed[0].exit_price == 103948.0  # -0.05% slippage on BUY exit
+
+
+def test_active_runner_switch_and_decision_logs(tmp_path):
+    db_file = str(tmp_path / "test_runner.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+
+    assert storage.get_active_runner() == "server"
+    storage.set_active_runner("local")
+    mode, updated_at = storage.get_active_runner_info()
+    assert mode == "local"
+    assert updated_at is not None
+
+    storage.add_decision_log(
+        action="รอดูจังหวะ (HOLD)",
+        market_mood="ตลาดนิ่ง",
+        technique_used="EMA 20/50 + RSI",
+        reasoning_human="รอดูความชัดเจนก่อนเข้าไม้ครับ",
+    )
+    rows = storage._conn.execute("SELECT action, market_mood FROM decision_logs").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["action"] == "รอดูจังหวะ (HOLD)"
