@@ -47,20 +47,120 @@ class StorageBackend(Protocol):
     def cleanup_old_hold_logs(self, days: int = 60) -> int: ...
 
 
+class _Pg8000CursorWrapper:
+    def __init__(self, cur: Any) -> None:
+        self._cur = cur
+
+    @property
+    def rowcount(self) -> int:
+        return int(self._cur.rowcount or 0)
+
+    def execute(self, sql: str, params: tuple | list | None = None) -> None:
+        if params is None:
+            self._cur.execute(sql)
+        else:
+            self._cur.execute(sql, tuple(params))
+
+    def fetchone(self) -> dict[str, Any] | None:
+        row = self._cur.fetchone()
+        if row is None or not self._cur.description:
+            return None
+        cols = [d[0] for d in self._cur.description]
+        return dict(zip(cols, row))
+
+    def fetchall(self) -> list[dict[str, Any]]:
+        rows = self._cur.fetchall()
+        if not rows or not self._cur.description:
+            return []
+        cols = [d[0] for d in self._cur.description]
+        return [dict(zip(cols, r)) for r in rows]
+
+    def __enter__(self) -> _Pg8000CursorWrapper:
+        return self
+
+    def __exit__(self, *args: Any) -> None:
+        self._cur.close()
+
+
+class _Pg8000ConnWrapper:
+    def __init__(self, conn: Any) -> None:
+        self._conn = conn
+
+    def cursor(self) -> _Pg8000CursorWrapper:
+        return _Pg8000CursorWrapper(self._conn.cursor())
+
+    def commit(self) -> None:
+        self._conn.commit()
+
+    def __enter__(self) -> _Pg8000ConnWrapper:
+        return self
+
+    def __exit__(self, exc_type: Any, *args: Any) -> None:
+        if exc_type is not None:
+            self._conn.rollback()
+        self._conn.close()
+
+
+def _connect_pg8000(dsn: str) -> _Pg8000ConnWrapper:
+    import ssl
+    import urllib.parse
+    import pg8000.dbapi
+
+    if dsn.startswith(("postgres://", "postgresql://")):
+        u = urllib.parse.urlparse(dsn)
+        host = u.hostname or "localhost"
+        port = u.port or 5432
+        database = u.path.lstrip("/") or "postgres"
+        user = urllib.parse.unquote(u.username or "postgres")
+        password = urllib.parse.unquote(u.password or "")
+    else:
+        kv = dict(part.split("=", 1) for part in dsn.split() if "=" in part)
+        host = kv.get("host", "localhost")
+        port = int(kv.get("port", "5432"))
+        database = kv.get("dbname", "postgres")
+        user = kv.get("user", "postgres")
+        password = kv.get("password", "")
+
+    ssl_ctx = None
+    if host not in ("localhost", "127.0.0.1"):
+        ssl_ctx = ssl.create_default_context()
+        ssl_ctx.check_hostname = False
+        ssl_ctx.verify_mode = ssl.CERT_NONE
+
+    raw = pg8000.dbapi.connect(
+        host=host,
+        port=port,
+        database=database,
+        user=user,
+        password=password,
+        ssl_context=ssl_ctx,
+        timeout=10,
+    )
+    return _Pg8000ConnWrapper(raw)
+
+
 class PostgresStorage:
     """PostgreSQL / Supabase repository with automatic schema initialization."""
 
     def __init__(self, dsn: str, initial_capital_thb: float = 1000.0) -> None:
-        import psycopg
-        from psycopg.rows import dict_row
+        self._psycopg = None
+        self._dict_row = None
+        try:
+            import psycopg
+            from psycopg.rows import dict_row
 
-        self._psycopg = psycopg
-        self._dict_row = dict_row
+            self._psycopg = psycopg
+            self._dict_row = dict_row
+        except ImportError:
+            logger.info("psycopg native binary unavailable; using pure-Python pg8000 driver.")
+
         self.dsn = dsn
         self._init_schema(initial_capital_thb)
 
     def _conn(self):
-        return self._psycopg.connect(self.dsn, row_factory=self._dict_row)
+        if self._psycopg is not None:
+            return self._psycopg.connect(self.dsn, row_factory=self._dict_row)
+        return _connect_pg8000(self.dsn)
 
     def _init_schema(self, initial_capital_thb: float) -> None:
         with self._conn() as conn, conn.cursor() as cur:

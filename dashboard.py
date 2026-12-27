@@ -299,15 +299,17 @@ def _connect_readonly(db_path: str) -> sqlite3.Connection:
 
 def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
     if database_url:
-        import psycopg
+        from src.storage import PostgresStorage
 
-        with psycopg.connect(database_url) as conn:
-            agents = pd.read_sql_query("SELECT * FROM agents ORDER BY id ASC", conn)
-            strategies = pd.read_sql_query("SELECT * FROM strategies ORDER BY id DESC", conn)
-            trades = pd.read_sql_query("SELECT * FROM trades ORDER BY id DESC", conn)
-            lessons = pd.read_sql_query("SELECT * FROM failure_lessons ORDER BY id DESC", conn)
+        store = PostgresStorage(database_url, initial_capital_thb=INITIAL_CAPITAL_THB)
+        with store._conn() as conn:
+            raw_conn = getattr(conn, "_conn", conn)
+            agents = pd.read_sql_query("SELECT * FROM agents ORDER BY id ASC", raw_conn)
+            strategies = pd.read_sql_query("SELECT * FROM strategies ORDER BY id DESC", raw_conn)
+            trades = pd.read_sql_query("SELECT * FROM trades ORDER BY id DESC", raw_conn)
+            lessons = pd.read_sql_query("SELECT * FROM failure_lessons ORDER BY id DESC", raw_conn)
             try:
-                journal = pd.read_sql_query("SELECT * FROM decision_logs ORDER BY id DESC LIMIT 30", conn)
+                journal = pd.read_sql_query("SELECT * FROM decision_logs ORDER BY id DESC LIMIT 30", raw_conn)
             except Exception:
                 journal = pd.DataFrame()
         return {"agents": agents, "strategies": strategies, "trades": trades, "lessons": lessons, "journal": journal}
