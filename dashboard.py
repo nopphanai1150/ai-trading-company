@@ -514,7 +514,7 @@ def _render_dashboard(db_path: str, database_url: str = "") -> None:
     open_df = trades_df[trades_df["status"] == "OPEN"] if not trades_df.empty else pd.DataFrame()
 
     if not closed_df.empty and "closed_at" in closed_df.columns:
-        monthly_closed = closed_df[closed_df["closed_at"].fillna("").str.startswith(month_prefix)]
+        monthly_closed = closed_df[closed_df["closed_at"].fillna("").astype(str).str.startswith(month_prefix)]
         monthly_pnl = float(monthly_closed["pnl_thb"].fillna(0).sum())
     else:
         monthly_pnl = 0.0
