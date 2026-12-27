@@ -1,0 +1,18 @@
+[Unit]
+Description=Self-Improving AI Trading Bot (Paper Trading)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/ai-trading-company
+EnvironmentFile=/opt/ai-trading-company/.env
+ExecStart=/opt/ai-trading-company/.venv/bin/python /opt/ai-trading-company/main.py run --sqlite
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/ai-trading-company/logs/trading-bot.log
+StandardError=append:/opt/ai-trading-company/logs/trading-bot.error.log
+
+[Install]
+WantedBy=multi-user.target

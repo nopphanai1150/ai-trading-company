@@ -1,0 +1,18 @@
+[Unit]
+Description=AI Trading Company Streamlit Dashboard
+After=network-online.target trading-bot.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/ai-trading-company
+EnvironmentFile=/opt/ai-trading-company/.env
+ExecStart=/opt/ai-trading-company/.venv/bin/streamlit run /opt/ai-trading-company/dashboard.py --server.port 8501 --server.address 0.0.0.0 --server.headless true
+Restart=always
+RestartSec=10
+StandardOutput=append:/opt/ai-trading-company/logs/dashboard.log
+StandardError=append:/opt/ai-trading-company/logs/dashboard.error.log
+
+[Install]
+WantedBy=multi-user.target

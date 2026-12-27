@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from src.agent_brain import AgentBrain, APIRateLimitGuard, BANGKOK_TZ, StrategyReview
+from src.market_fetcher import MarketAndNewsFetcher, compute_atr, compute_ema, compute_rsi
+from src.models import MarketSnapshot, NewsItem, TradeDecision
+from src.notifier import LineNotifier
+from src.risk_engine import RiskEngine
+from src.scheduler import TradingOrchestrator
+from src.storage import QdrantSkillStore, SQLiteStorage
+
+
+def _make_snapshot(price: float = 95000.0, change_pct: float = 2.0, vol_pct: float = 2.5) -> MarketSnapshot:
+    return MarketSnapshot(
+        symbol="BTCUSDT",
+        price_usdt=price,
+        price_change_24h_pct=change_pct,
+        high_24h=price * 1.02,
+        low_24h=price * 0.98,
+        volume_24h=2000.0,
+        volatility_pct=vol_pct,
+        fetched_at=datetime.now(timezone.utc),
+        is_mock=True,
+        news=[NewsItem(title="BTC holds steady", source="MockRSS", published="now")],
+    )
+
+
+def test_fee_and_tp_sl_and_verified_skill_promotion(tmp_path):
+    db_file = str(tmp_path / "test.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    brain = AgentBrain(api_key="", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, brain=brain)
+
+    strategy = storage.get_strategy(1)
+    assert strategy is not None
+
+    for _ in range(4):
+        snap = _make_snapshot(price=100000.0)
+        decision = TradeDecision(
+            action="BUY",
+            amount_thb=200.0,
+            stop_loss_pct=1.5,
+            take_profit_pct=3.0,
+            market_regime="UPTREND",
+            reason="Test win",
+            is_mock=True,
+        )
+        res = engine.execute_decision(decision, snap, strategy)
+        assert res.executed is True
+        assert res.trade is not None
+        assert res.trade.fee_thb == 0.2
+
+        closed = engine.check_open_trades_tp_sl(current_price=103500.0)
+        assert len(closed) == 1
+        assert closed[0].pnl_thb is not None and closed[0].pnl_thb > 0
+        strategy = storage.get_strategy(1)
+
+    assert strategy is not None
+    assert strategy.wins == 4
+    assert strategy.status == "VERIFIED_SKILL"
+    assert len(skill_store.search_skills("UPTREND")) == 1
+
+
+def test_two_consecutive_losses_trigger_ai_strategy_review_adjust_and_suspend(tmp_path):
+    db_file = str(tmp_path / "test_review.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    brain = AgentBrain(api_key="", dry_run=True)
+
+    # Case 1: AI decides ADJUST
+    brain.review_strategy_health = lambda s, reasons: StrategyReview(  # type: ignore[method-assign]
+        decision="ADJUST",
+        new_rules={"max_position_pct": 0.12, "default_sl_pct": 1.0, "default_tp_pct": 2.5},
+        reason="ลดขนาดไม้และกระชับ SL",
+    )
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, brain=brain)
+
+    for _ in range(2):
+        strategy = storage.get_strategy(1)
+        res = engine.execute_decision(
+            TradeDecision("BUY", 100.0, 2.0, 4.0, "SIDEWAYS", "Test loss", True),
+            _make_snapshot(100000.0),
+            strategy,
+        )
+        assert res.executed is True
+        engine.check_open_trades_tp_sl(current_price=97500.0, news_snapshot="Bearish headline")
+
+    strategy = storage.get_strategy(1)
+    assert strategy is not None
+    assert strategy.status == "TESTING"  # Not hardcoded SUSPENDED!
+    assert strategy.consecutive_losses == 0
+    assert strategy.json_rules["max_position_pct"] == 0.12
+    assert len(storage.get_recent_failure_reasons()) == 1
+
+    # Case 2: AI decides SUSPEND
+    brain.review_strategy_health = lambda s, reasons: StrategyReview(  # type: ignore[method-assign]
+        decision="SUSPEND",
+        cooldown_hours=3,
+        reason="พักกลยุทธ์ 3 ชม.",
+    )
+    for _ in range(2):
+        strategy = storage.get_strategy(1)
+        engine.execute_decision(
+            TradeDecision("BUY", 100.0, 2.0, 4.0, "SIDEWAYS", "Test loss 2", True),
+            _make_snapshot(100000.0),
+            strategy,
+        )
+        engine.check_open_trades_tp_sl(current_price=97500.0)
+
+    strategy = storage.get_strategy(1)
+    assert strategy is not None
+    assert strategy.status == "SUSPENDED"
+    assert strategy.cooldown_until is not None
+
+    blocked = engine.execute_decision(
+        TradeDecision("BUY", 100.0, 1.5, 3.0, "SIDEWAYS", "Retry", True),
+        _make_snapshot(100000.0),
+        strategy,
+    )
+    assert blocked.executed is False
+    assert "Cooldown active" in blocked.message
+
+
+def test_monthly_max_drawdown_halts_trading(tmp_path):
+    db_file = str(tmp_path / "test_dd.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0)
+
+    t = storage.create_trade(1, 1, "BTCUSDT", "BUY", 100000.0, 200.0, 0.2, 2.0, 4.0)
+    storage.close_trade(t.id, exit_price=45000.0, fee_thb=0.1, pnl_thb=-110.0)
+
+    breached, dd_pct = engine.is_monthly_drawdown_breached()
+    assert breached is True
+    assert dd_pct <= -10.0
+
+    res = engine.execute_decision(
+        TradeDecision("BUY", 100.0, 1.5, 3.0, "UPTREND", "Should halt", True),
+        _make_snapshot(100000.0),
+        storage.get_strategy(1),
+    )
+    assert res.executed is False
+    assert "HALTED" in res.message
+
+
+def test_api_rate_limit_guard_and_news_compression():
+    fake_now = [datetime(2026, 12, 27, 23, 0, tzinfo=BANGKOK_TZ)]
+    guard = APIRateLimitGuard(
+        max_calls_per_day=2,
+        min_interval_seconds=300,
+        strategy_review_cooldown_seconds=4 * 3600,
+        now_fn=lambda: fake_now[0],
+    )
+
+    ok, _ = guard.can_call()
+    assert ok is True
+    guard.record_call(strategy_review_id=1)
+    assert guard.quota_label() == "AI Calls Today: 1/2"
+
+    # Within 5-minute cooldown
+    ok2, msg2 = guard.can_call()
+    assert ok2 is False
+    assert "5-min" in msg2
+
+    # Advance 6 minutes: normal call allowed, but strategy #1 review still in 4h cooldown
+    fake_now[0] += timedelta(minutes=6)
+    ok_strat, msg_strat = guard.can_call(strategy_review_id=1)
+    assert ok_strat is False
+    assert "reviewed recently" in msg_strat
+
+    ok3, _ = guard.can_call()
+    assert ok3 is True
+    guard.record_call()
+    assert guard.quota_label() == "AI Calls Today: 2/2"
+
+    # Daily quota reached
+    fake_now[0] += timedelta(minutes=10)
+    ok4, msg4 = guard.can_call()
+    assert ok4 is False
+    assert "Daily AI quota reached" in msg4
+
+    # Midnight Bangkok reset
+    fake_now[0] = datetime(2026, 12, 28, 0, 5, tzinfo=BANGKOK_TZ)
+    ok5, _ = guard.can_call()
+    assert ok5 is True
+    assert guard.quota_label() == "AI Calls Today: 0/2"
+
+    # 429 exponential backoff
+    until = guard.record_rate_limit_error()
+    assert until > fake_now[0]
+    ok6, msg6 = guard.can_call()
+    assert ok6 is False
+    assert "backoff" in msg6
+
+    # News compression deduplicates and caps items
+    snap = MarketSnapshot(
+        symbol="BTCUSDT",
+        price_usdt=95000.0,
+        price_change_24h_pct=1.0,
+        high_24h=96000.0,
+        low_24h=94000.0,
+        volume_24h=1000.0,
+        volatility_pct=2.0,
+        fetched_at=datetime.now(timezone.utc),
+        news=[
+            NewsItem("Same headline", "A", "1"),
+            NewsItem("Same headline", "B", "2"),
+            NewsItem("Second headline", "A", "3"),
+        ],
+    )
+    compressed = AgentBrain.compress_news(snap, max_items=6)
+    assert len(compressed) == 2
+
+
+def test_skip_ai_when_price_move_small_and_no_new_news(tmp_path):
+    db_file = str(tmp_path / "test_skip.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    fetcher = MarketAndNewsFetcher("https://testnet.binance.vision/api", "BTCUSDT", dry_run=True)
+    fixed_snap = _make_snapshot(price=95000.0)
+    fetcher.fetch_snapshot = lambda: fixed_snap  # type: ignore[method-assign]
+
+    brain = AgentBrain(api_key="", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, brain=brain)
+    notifier = LineNotifier("", "", dry_run=True)
+
+    orch = TradingOrchestrator(
+        fetcher, brain, engine, storage, skill_store, notifier, min_price_change_pct_to_call_ai=0.5
+    )
+    first_msg = orch.analyze_and_trade_job()
+    assert "Skipped AI call" not in first_msg
+
+    # Second run with <0.5% move and identical news
+    fetcher.fetch_snapshot = lambda: _make_snapshot(price=95100.0)  # type: ignore[method-assign]
+    second_msg = orch.analyze_and_trade_job()
+    assert "Skipped AI call" in second_msg
+
+
+def test_full_mock_orchestrator_and_weekly_consolidation(tmp_path):
+    db_file = str(tmp_path / "test_orch.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    fetcher = MarketAndNewsFetcher("https://testnet.binance.vision/api", "BTCUSDT", dry_run=True)
+    brain = AgentBrain(api_key="", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, brain=brain)
+    notifier = LineNotifier("", "", dry_run=True)
+
+    orch = TradingOrchestrator(fetcher, brain, engine, storage, skill_store, notifier)
+    orch.analyze_and_trade_job()
+    orch.check_tp_sl_job()
+    report = orch.daily_line_summary_job()
+    assert "AI Trading Daily Report" in report
+
+    consolidation_msg = orch.weekly_skill_consolidation_job()
+    assert "Weekly Consolidation complete" in consolidation_msg
+    old = storage.get_strategy(1)
+    assert old is not None and old.status == "ARCHIVED"
+
+
+def test_technical_indicators_and_slippage_simulation(tmp_path):
+    closes = [100.0 + i for i in range(60)]
+    highs = [c + 2.0 for c in closes]
+    lows = [c - 2.0 for c in closes]
+
+    ema20 = compute_ema(closes, 20)
+    ema50 = compute_ema(closes, 50)
+    rsi14 = compute_rsi(closes, 14)
+    atr14 = compute_atr(highs, lows, closes, 14)
+
+    assert ema20 > ema50  # Uptrend
+    assert rsi14 == 100.0  # Pure monotonic increase
+    assert atr14 == 4.0  # Constant high-low range of 4.0
+
+    # Verify 0.05% slippage is applied on BUY entry and exit
+    db_file = str(tmp_path / "test_slip.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, slippage_pct=0.05)
+
+    snap = _make_snapshot(price=100000.0)
+    res = engine.execute_decision(
+        TradeDecision("BUY", 100.0, 2.0, 3.0, "UPTREND", "Slip test", True),
+        snap,
+        storage.get_strategy(1),
+    )
+    assert res.executed is True
+    assert res.trade is not None
+    assert res.trade.entry_price == 100050.0  # +0.05% slippage
+
+    closed = engine.check_open_trades_tp_sl(current_price=104000.0)
+    assert len(closed) == 1
+    assert closed[0].exit_price == 103948.0  # -0.05% slippage on BUY exit

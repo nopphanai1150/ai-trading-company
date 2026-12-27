@@ -1,0 +1,13 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+*.log
+logs/
+.pytest_cache/
