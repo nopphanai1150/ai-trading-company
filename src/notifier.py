@@ -10,9 +10,21 @@ logger = logging.getLogger(__name__)
 LINE_PUSH_URL = "https://api.line.me/v2/bot/message/push"
 
 
+def _get_secret(name: str) -> str:
+    val = os.getenv(name, "").strip()
+    if val:
+        return val
+    try:
+        import streamlit as st
+
+        return str(st.secrets.get(name, "")).strip()
+    except Exception:
+        return ""
+
+
 def send_alert(message: str, level: str = "INFO") -> bool:
     """
-    Sends an alert to Discord Webhook and/or Telegram Bot if configured via env vars.
+    Sends an alert to Discord Webhook and/or Telegram Bot if configured via env vars or Streamlit secrets.
     Never raises on network/config errors so trading loop stays resilient.
     """
     level_upper = level.upper()
@@ -21,10 +33,10 @@ def send_alert(message: str, level: str = "INFO") -> bool:
     )
     formatted = f"{prefix} {message}"
 
-    discord_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip()
-    tg_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-    tg_chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
-    dry_run = os.getenv("DRY_RUN", "false").strip().lower() in ("1", "true", "yes")
+    discord_url = _get_secret("DISCORD_WEBHOOK_URL")
+    tg_token = _get_secret("TELEGRAM_BOT_TOKEN")
+    tg_chat_id = _get_secret("TELEGRAM_CHAT_ID")
+    dry_run = _get_secret("DRY_RUN").lower() in ("1", "true", "yes")
 
     if dry_run and not (discord_url or (tg_token and tg_chat_id)):
         logger.info("[ALERT MOCK] %s", formatted)
