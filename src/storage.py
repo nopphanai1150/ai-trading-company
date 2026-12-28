@@ -47,6 +47,7 @@ class StorageBackend(Protocol):
     def set_active_runner(self, mode: str) -> None: ...
     def get_schedule_settings(self) -> tuple[float, datetime | None]: ...
     def set_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None: ...
+    def update_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None: ...
     def add_manual_action_log(
         self,
         action_type: str,
@@ -641,6 +642,9 @@ class PostgresStorage:
             )
             conn.commit()
 
+    def update_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None:
+        self.set_schedule_settings(interval_hours=interval_hours, next_run_at=next_run_at)
+
     def add_manual_action_log(
         self,
         action_type: str,
@@ -1223,6 +1227,9 @@ class SQLiteStorage:
             (round(float(interval_hours), 4), next_str, now),
         )
         self._conn.commit()
+
+    def update_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None:
+        self.set_schedule_settings(interval_hours=interval_hours, next_run_at=next_run_at)
 
     def add_manual_action_log(
         self,

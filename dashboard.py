@@ -1144,20 +1144,18 @@ def _render_dashboard(
                 pnl_color = "accent-green" if pnl_num >= 0 else "accent-red"
                 pnl_html = f' · <span class="{pnl_color}"><b>{pnl_num:+,.2f} บาท</b></span>'
 
-            st.markdown(
-                f"""
-                <div class="journal-card {cls_name}">
-                    <div class="journal-header">
-                        <div class="journal-action">{html.escape(action_str)}{pnl_html}</div>
-                        <div class="journal-time">🕒 {when_th}</div>
-                    </div>
-                    <div class="journal-meta">🎭 <b>อารมณ์ตลาด:</b> {mood} &nbsp;|&nbsp; 🛠️ <b>เทคนิคที่ใช้:</b> {tech}</div>
-                    {skip_html}
-                    <div class="journal-reason">💬 {reason}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+            journal_html = (
+                f'<div class="journal-card {cls_name}">'
+                f'<div class="journal-header">'
+                f'<div class="journal-action">{html.escape(action_str)}{pnl_html}</div>'
+                f'<div class="journal-time">🕒 {when_th}</div>'
+                f'</div>'
+                f'<div class="journal-meta">🎭 <b>อารมณ์ตลาด:</b> {mood} &nbsp;|&nbsp; 🛠️ <b>เทคนิคที่ใช้:</b> {tech}</div>'
+                f'{skip_html}'
+                f'<div class="journal-reason">💬 {reason}</div>'
+                f'</div>'
             )
+            st.markdown(journal_html, unsafe_allow_html=True)
 
     # 5.5 Weekly Self-Improvement Review
     _render_weekly_review_panel(db_path, database_url, weekly_reviews_df)
