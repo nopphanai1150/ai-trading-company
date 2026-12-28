@@ -361,3 +361,83 @@ def test_risk_manager_kill_switch_and_cleanup_and_alerts(tmp_path, monkeypatch):
     monkeypatch.delenv("DISCORD_WEBHOOK_URL", raising=False)
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
     assert send_alert("Test alert", level="INFO") is True
+
+
+def test_skip_reason_custom_schedule_manual_actions_and_weekly_review(tmp_path):
+    from weekly_review import filter_manual_actions, run_weekly_review
+
+    db_file = str(tmp_path / "test_new_features.db")
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    skill_store = QdrantSkillStore(host="localhost", port=6333, collection="test", dry_run=True)
+    fetcher = MarketAndNewsFetcher("https://testnet.binance.vision/api", "BTCUSDT", dry_run=True)
+    fixed_snap = _make_snapshot(price=95000.0)
+    fetcher.fetch_snapshot = lambda: fixed_snap  # type: ignore[method-assign]
+    brain = AgentBrain(api_key="", dry_run=True)
+    engine = RiskEngine(storage=storage, skill_store=skill_store, initial_capital_thb=1000.0, brain=brain)
+    notifier = LineNotifier("", "", dry_run=True)
+    orch = TradingOrchestrator(fetcher, brain, engine, storage, skill_store, notifier, min_price_change_pct_to_call_ai=0.5)
+
+    # 1. Custom schedule gate skips when next_run_at is in the future and logs skip_reason
+    future_dt = datetime.now(timezone.utc) + timedelta(hours=2)
+    storage.set_schedule_settings(interval_hours=2.0, next_run_at=future_dt)
+    msg_sched = orch.analyze_and_trade_job()
+    assert "Skipped AI call" in msg_sched
+    logs = storage._conn.execute("SELECT action, skip_reason FROM decision_logs ORDER BY id DESC").fetchall()
+    assert logs[0]["skip_reason"] is not None and "ยังไม่ถึงเวลา" in logs[0]["skip_reason"]
+
+    # 2. Allow run now -> then small price move logs skip_reason with %
+    storage.set_schedule_settings(interval_hours=4.0, next_run_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    orch.analyze_and_trade_job()
+    storage.set_schedule_settings(interval_hours=4.0, next_run_at=datetime.now(timezone.utc) - timedelta(minutes=1))
+    fetcher.fetch_snapshot = lambda: _make_snapshot(price=95100.0)  # type: ignore[method-assign]
+    orch.analyze_and_trade_job()
+    latest_log = storage._conn.execute("SELECT skip_reason FROM decision_logs ORDER BY id DESC LIMIT 1").fetchone()
+    assert latest_log["skip_reason"] is not None and "MIN_PRICE_CHANGE_PCT_TO_CALL_AI" in latest_log["skip_reason"]
+
+    # 3. Post-action manual trade / SL reason flow
+    pending_id = storage.add_manual_action_log(
+        action_type="MANUAL_BUY",
+        symbol="BTCUSDT",
+        price=95100.0,
+        amount_thb=100.0,
+        stop_loss_price=93000.0,
+        reason=None,
+        reason_status="PENDING",
+    )
+    pending_rows = storage.get_pending_manual_actions()
+    assert len(pending_rows) == 1
+    assert pending_rows[0]["id"] == pending_id
+
+    storage.update_manual_action_reason(pending_id, "แนวรับแข็งแกร่งและมีแรงซื้อกลับ")
+    assert storage.get_pending_manual_actions() == []
+
+    # 4. Weekly review excludes 'test' / 'ทดสอบ' and skips NULL reasons
+    storage.add_manual_action_log(action_type="SET_STOP_LOSS", price=95000.0, stop_loss_price=94000.0, reason="Test SL button", reason_status="COMPLETED")
+    storage.add_manual_action_log(action_type="CHANGE_SCHEDULE", old_interval_hours=4.0, new_interval_hours=1.0, reason="ทดสอบระบบเปลี่ยนเวลา", reason_status="COMPLETED")
+    storage.add_manual_action_log(action_type="MANUAL_SELL", price=95500.0, amount_thb=50.0, reason=None, reason_status="PENDING")
+
+    all_actions = storage.get_manual_actions_since(datetime.now(timezone.utc) - timedelta(days=7))
+    filtered = filter_manual_actions(all_actions)
+    assert filtered["excluded_test_count"] == 2
+    assert filtered["pending_reason_count"] == 1
+    assert filtered["total_manual_actions"] == 1
+
+    review = run_weekly_review(storage=storage, dry_run=True)
+    assert review["excluded_test_count"] == 2
+    assert review["total_manual_actions"] == 1
+    saved_reviews = storage.get_weekly_reviews(limit=5)
+    assert len(saved_reviews) == 1
+    assert saved_reviews[0]["excluded_test_count"] == 2
+
+
+def test_pandas_utc_datetime64_handling():
+    import pandas as pd
+
+    df = pd.DataFrame({
+        "closed_at": pd.to_datetime(["2026-12-28T08:00:00Z", None], utc=True),
+        "pnl_thb": [15.5, 0.0],
+    })
+    closed_dt = pd.to_datetime(df["closed_at"], errors="coerce", utc=True)
+    monthly = df[(closed_dt.dt.year == 2026) & (closed_dt.dt.month == 12)]
+    assert len(monthly) == 1
+    assert float(monthly["pnl_thb"].sum()) == 15.5

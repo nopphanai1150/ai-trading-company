@@ -65,17 +65,47 @@ CREATE TABLE IF NOT EXISTS decision_logs (
     technique_used TEXT NOT NULL DEFAULT '',
     reasoning_human TEXT NOT NULL DEFAULT '',
     pnl_thb NUMERIC(14, 2),
+    skip_reason TEXT,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS bot_settings (
     key VARCHAR(64) PRIMARY KEY,
     value TEXT NOT NULL,
+    next_run_interval_hours NUMERIC NOT NULL DEFAULT 4,
+    next_run_at TIMESTAMP WITH TIME ZONE,
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
-INSERT INTO bot_settings (key, value)
-VALUES ('active_runner', 'server')
+CREATE TABLE IF NOT EXISTS manual_action_logs (
+    id SERIAL PRIMARY KEY,
+    action_type TEXT NOT NULL CHECK (
+        action_type IN ('CHANGE_SCHEDULE', 'MANUAL_BUY', 'MANUAL_SELL', 'SET_STOP_LOSS', 'CLOSE_STOP_LOSS')
+    ),
+    symbol TEXT,
+    price NUMERIC(18, 8),
+    amount_thb NUMERIC(14, 2),
+    stop_loss_price NUMERIC(18, 8),
+    old_interval_hours NUMERIC(8, 2),
+    new_interval_hours NUMERIC(8, 2),
+    reason TEXT,
+    reason_status TEXT NOT NULL DEFAULT 'PENDING' CHECK (reason_status IN ('PENDING', 'COMPLETED')),
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS weekly_reviews (
+    id SERIAL PRIMARY KEY,
+    week_start TIMESTAMP WITH TIME ZONE NOT NULL,
+    week_end TIMESTAMP WITH TIME ZONE NOT NULL,
+    summary_text TEXT NOT NULL,
+    balance_findings TEXT NOT NULL DEFAULT '',
+    total_manual_actions INT NOT NULL DEFAULT 0,
+    excluded_test_count INT NOT NULL DEFAULT 0,
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+);
+
+INSERT INTO bot_settings (key, value, next_run_interval_hours)
+VALUES ('active_runner', 'server', 4)
 ON CONFLICT (key) DO NOTHING;
 
 CREATE INDEX IF NOT EXISTS idx_trades_status ON trades(status);

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -14,6 +14,7 @@ from src.risk_engine import RiskEngine
 from src.storage import QdrantSkillStore, StorageBackend
 
 logger = logging.getLogger(__name__)
+BANGKOK_TZ = timezone(timedelta(hours=7))
 
 
 class TradingOrchestrator:
@@ -61,9 +62,41 @@ class TradingOrchestrator:
             raise
 
     def _run_analyze_and_trade(self) -> str:
-        breached, dd_pct = self.risk_engine.is_monthly_drawdown_breached()
+        now = datetime.now(timezone.utc)
+        interval_hours, next_run_at = self.storage.get_schedule_settings()
+        if next_run_at is not None and now < next_run_at:
+            remaining = next_run_at - now
+            mins = max(1, int(remaining.total_seconds() // 60))
+            next_bkk = next_run_at.astimezone(BANGKOK_TZ).strftime("%Y-%m-%d %H:%M +07")
+            skip_msg = f"ยังไม่ถึงเวลาเทรดรอบถัดไปที่ตั้งไว้ ({next_bkk}, เหลืออีก {mins} นาที)"
+            self.storage.add_decision_log(
+                action="ข้ามการเรียก AI (SCHEDULE)",
+                market_mood="-",
+                technique_used="Custom Schedule Guard",
+                reasoning_human=skip_msg,
+                pnl_thb=None,
+                skip_reason=skip_msg,
+            )
+            logger.info("Skipped AI call: %s", skip_msg)
+            return f"Skipped AI call: {skip_msg}"
+
+        # Advance next_run_at based on configured interval_hours
+        self.storage.set_schedule_settings(
+            interval_hours=interval_hours,
+            next_run_at=now + timedelta(hours=max(0.05, interval_hours)),
+        )
+
+        breached, dd_pct = self.risk_engine.is_monthly_drawdown_breached(now)
         if breached:
             msg = f"Monthly Max Drawdown breached ({dd_pct:.2f}%). Skipping AI analysis for this month."
+            self.storage.add_decision_log(
+                action="ข้ามการเรียก AI (DRAWDOWN)",
+                market_mood="หยุดพักเพื่อปกป้องเงินต้น",
+                technique_used="Monthly Drawdown Guard",
+                reasoning_human=msg,
+                pnl_thb=None,
+                skip_reason=f"ขาดทุนรายเดือนแตะลิมิต ({dd_pct:.2f}% <= -10%)",
+            )
             logger.warning(msg)
             return msg
 
@@ -73,9 +106,21 @@ class TradingOrchestrator:
             move_pct = abs(snapshot.price_usdt - self._last_analyzed_price) / self._last_analyzed_price * 100.0
             has_new_news = bool(current_news_titles - self._last_news_titles)
             if move_pct < self.min_price_change_pct_to_call_ai and not has_new_news:
+                skip_reason = (
+                    f"ราคาแกว่งไม่ถึงเกณฑ์ MIN_PRICE_CHANGE_PCT_TO_CALL_AI "
+                    f"({move_pct:.2f}% < {self.min_price_change_pct_to_call_ai:.2f}%) และไม่มีข่าวใหม่"
+                )
                 msg = (
                     f"Skipped AI call: price move {move_pct:.2f}% < {self.min_price_change_pct_to_call_ai:.2f}% "
                     f"and no new news. ({self.brain.rate_guard.quota_label()})"
+                )
+                self.storage.add_decision_log(
+                    action="ข้ามการเรียก AI (SKIP)",
+                    market_mood="ตลาดนิ่ง (ราคาแกว่งน้อยกว่าเกณฑ์)",
+                    technique_used="API Rate Limit & Volatility Filter",
+                    reasoning_human=skip_reason,
+                    pnl_thb=None,
+                    skip_reason=skip_reason,
                 )
                 logger.info(msg)
                 return msg
@@ -90,6 +135,26 @@ class TradingOrchestrator:
         )
         recent_failures = self.storage.get_recent_failure_reasons(limit=5)
         strategy = self.storage.get_strategy_for_regime("SIDEWAYS")
+
+        if (
+            strategy is not None
+            and strategy.status == "SUSPENDED"
+            and strategy.cooldown_until is not None
+            and now < strategy.cooldown_until
+        ):
+            rem_sec = max(60, int((strategy.cooldown_until - now).total_seconds()))
+            rem_h, rem_m = divmod(rem_sec // 60, 60)
+            skip_reason = f"ติด COOLDOWN_HOURS ของกลยุทธ์ '{strategy.name}' (เหลือเวลาอีก {rem_h} ชม. {rem_m} นาที)"
+            self.storage.add_decision_log(
+                action="ข้ามการเรียก AI (COOLDOWN)",
+                market_mood="พักกลยุทธ์ชั่วคราว",
+                technique_used="Cooldown Guard",
+                reasoning_human=skip_reason,
+                pnl_thb=None,
+                skip_reason=skip_reason,
+            )
+            logger.info(skip_reason)
+            return skip_reason
 
         decision = self.brain.decide(
             snapshot=snapshot,
@@ -112,12 +177,20 @@ class TradingOrchestrator:
             "SELL": "เปิดไม้ขาย (SELL)",
             "HOLD": "รอดูจังหวะ (HOLD)",
         }
+        skip_reason_val: str | None = None
+        if decision.action == "HOLD":
+            short_reason = (decision.reason or decision.reasoning_human or "ตลาดยังไม่ชัดเจน")[:140]
+            skip_reason_val = f"AI วิเคราะห์แล้วตอบ HOLD ({short_reason})"
+        elif not result.executed:
+            skip_reason_val = f"Risk Engine ระงับคำสั่ง: {result.message}"
+
         self.storage.add_decision_log(
             action=action_map.get(decision.action, decision.action),
             market_mood=decision.market_mood or decision.market_regime,
             technique_used=decision.technique_used or "ดูแนวโน้ม EMA 20/50 + RSI + ATR + ข่าว RSS",
             reasoning_human=decision.reasoning_human or decision.reason,
             pnl_thb=None,
+            skip_reason=skip_reason_val,
         )
         logger.info(
             "4h Decision [%s | %s | mock=%s | EMA20=%.2f EMA50=%.2f RSI14=%.1f ATR14=%.2f | amount=%.2f THB | SL=%.2f%% | TP=%.2f%% | %s | reason=%s]: %s",
@@ -191,6 +264,20 @@ class TradingOrchestrator:
         logger.info(msg)
         return msg
 
+    def weekly_self_improvement_review_job(self) -> str:
+        """Runs weekly to analyze manual actions vs AI decisions and save to weekly_reviews."""
+        from weekly_review import run_weekly_review
+
+        res = run_weekly_review(
+            storage=self.storage,
+            api_key=self.brain.api_key,
+            model=self.brain.model,
+            dry_run=self.brain.dry_run,
+        )
+        msg = f"Weekly Self-Improvement Review saved (id={res['id']}, excluded_test={res['excluded_test_count']})."
+        logger.info(msg)
+        return msg
+
 
 def start_scheduler(orchestrator: TradingOrchestrator) -> None:
     scheduler = BlockingScheduler(timezone="Asia/Bangkok")
@@ -203,13 +290,16 @@ def start_scheduler(orchestrator: TradingOrchestrator) -> None:
         name="1m TP/SL Monitor",
     )
 
-    # 2. Every 4 hours: Market/News + Gemini Brain + Risk Engine
+    interval_hours, next_run_at = orchestrator.storage.get_schedule_settings()
+    interval_hours = max(0.05, float(interval_hours or 4.0))
+
+    # 2. Every N hours (default 4h, configurable via bot_settings): Market/News + Gemini Brain + Risk Engine
     scheduler.add_job(
         orchestrator.analyze_and_trade_job,
-        trigger=IntervalTrigger(hours=4),
+        trigger=IntervalTrigger(hours=interval_hours),
         id="ai_trade_cycle",
-        name="4h AI Analysis & Trade",
-        next_run_time=datetime.now(timezone.utc),
+        name=f"{interval_hours:g}h AI Analysis & Trade",
+        next_run_time=next_run_at if (next_run_at and next_run_at > datetime.now(timezone.utc)) else datetime.now(timezone.utc),
     )
 
     # 3. Daily 21:00: LINE detailed summary
@@ -226,6 +316,14 @@ def start_scheduler(orchestrator: TradingOrchestrator) -> None:
         trigger=CronTrigger(day_of_week="sun", hour=23, minute=0),
         id="weekly_skill_consolidation",
         name="Sunday 23:00 Skill Consolidation",
+    )
+
+    # 5. Weekly Sunday 23:05: Self-improvement review (Manual vs AI)
+    scheduler.add_job(
+        orchestrator.weekly_self_improvement_review_job,
+        trigger=CronTrigger(day_of_week="sun", hour=23, minute=5),
+        id="weekly_self_improvement_review",
+        name="Sunday 23:05 Weekly Self-Improvement Review",
     )
 
     logger.info("Scheduler started (Asia/Bangkok). Press Ctrl+C to exit.")

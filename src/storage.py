@@ -36,14 +36,44 @@ class StorageBackend(Protocol):
     def create_trade(self, agent_id: int, strategy_id: int | None, symbol: str, side: str, entry_price: float, amount_thb: float, fee_thb: float, stop_loss_pct: float, take_profit_pct: float) -> Trade: ...
     def get_open_trades(self) -> list[Trade]: ...
     def close_trade(self, trade_id: int, exit_price: float, fee_thb: float, pnl_thb: float) -> Trade: ...
+    def update_trade_stop_loss(self, trade_id: int, stop_loss_pct: float) -> None: ...
     def get_monthly_realized_pnl(self, year: int, month: int) -> float: ...
     def get_today_trades_summary(self) -> dict[str, Any]: ...
     def add_failure_lesson(self, strategy_id: int | None, market_context: dict[str, Any], news_snapshot: str, reason_failed: str) -> FailureLesson: ...
     def get_recent_failure_reasons(self, limit: int = 5) -> list[str]: ...
-    def add_decision_log(self, action: str, market_mood: str, technique_used: str, reasoning_human: str, pnl_thb: float | None = None) -> None: ...
+    def add_decision_log(self, action: str, market_mood: str, technique_used: str, reasoning_human: str, pnl_thb: float | None = None, skip_reason: str | None = None) -> None: ...
     def get_active_runner(self) -> str: ...
     def get_active_runner_info(self) -> tuple[str, datetime | None]: ...
     def set_active_runner(self, mode: str) -> None: ...
+    def get_schedule_settings(self) -> tuple[float, datetime | None]: ...
+    def set_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None: ...
+    def add_manual_action_log(
+        self,
+        action_type: str,
+        symbol: str | None = None,
+        price: float | None = None,
+        amount_thb: float | None = None,
+        stop_loss_price: float | None = None,
+        old_interval_hours: float | None = None,
+        new_interval_hours: float | None = None,
+        reason: str | None = None,
+        reason_status: str = "PENDING",
+    ) -> int: ...
+    def update_manual_action_reason(self, log_id: int, reason: str) -> None: ...
+    def get_pending_manual_actions(self) -> list[dict[str, Any]]: ...
+    def get_manual_actions_since(self, since: datetime) -> list[dict[str, Any]]: ...
+    def get_trades_since(self, since: datetime) -> list[dict[str, Any]]: ...
+    def get_decision_logs_since(self, since: datetime) -> list[dict[str, Any]]: ...
+    def save_weekly_review(
+        self,
+        week_start: datetime,
+        week_end: datetime,
+        summary_text: str,
+        balance_findings: str,
+        total_manual_actions: int,
+        excluded_test_count: int,
+    ) -> int: ...
+    def get_weekly_reviews(self, limit: int = 10) -> list[dict[str, Any]]: ...
     def cleanup_old_hold_logs(self, days: int = 60) -> int: ...
 
 
@@ -223,13 +253,42 @@ class PostgresStorage:
                     technique_used TEXT NOT NULL DEFAULT '',
                     reasoning_human TEXT NOT NULL DEFAULT '',
                     pnl_thb NUMERIC(14, 2),
+                    skip_reason TEXT,
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
                 );
                 CREATE TABLE IF NOT EXISTS bot_settings (
                     key VARCHAR(64) PRIMARY KEY,
                     value TEXT NOT NULL,
+                    next_run_interval_hours NUMERIC NOT NULL DEFAULT 4,
+                    next_run_at TIMESTAMP WITH TIME ZONE,
                     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
                 );
+                CREATE TABLE IF NOT EXISTS manual_action_logs (
+                    id SERIAL PRIMARY KEY,
+                    action_type TEXT NOT NULL,
+                    symbol TEXT,
+                    price NUMERIC(18, 8),
+                    amount_thb NUMERIC(14, 2),
+                    stop_loss_price NUMERIC(18, 8),
+                    old_interval_hours NUMERIC(8, 2),
+                    new_interval_hours NUMERIC(8, 2),
+                    reason TEXT,
+                    reason_status TEXT NOT NULL DEFAULT 'PENDING',
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS weekly_reviews (
+                    id SERIAL PRIMARY KEY,
+                    week_start TIMESTAMP WITH TIME ZONE NOT NULL,
+                    week_end TIMESTAMP WITH TIME ZONE NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    balance_findings TEXT NOT NULL DEFAULT '',
+                    total_manual_actions INT NOT NULL DEFAULT 0,
+                    excluded_test_count INT NOT NULL DEFAULT 0,
+                    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                ALTER TABLE decision_logs ADD COLUMN IF NOT EXISTS skip_reason TEXT;
+                ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_run_interval_hours NUMERIC NOT NULL DEFAULT 4;
+                ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_run_at TIMESTAMP WITH TIME ZONE;
                 """
             )
             cur.execute("SELECT COUNT(*) AS cnt FROM agents")
@@ -424,6 +483,14 @@ class PostgresStorage:
             conn.commit()
             return self._row_to_trade(row)
 
+    def update_trade_stop_loss(self, trade_id: int, stop_loss_pct: float) -> None:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE trades SET stop_loss_pct = %s WHERE id = %s AND status = 'OPEN'",
+                (round(stop_loss_pct, 3), trade_id),
+            )
+            conn.commit()
+
     def get_monthly_realized_pnl(self, year: int, month: int) -> float:
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
@@ -498,16 +565,25 @@ class PostgresStorage:
         technique_used: str,
         reasoning_human: str,
         pnl_thb: float | None = None,
+        skip_reason: str | None = None,
     ) -> None:
         from datetime import timedelta
         bkk_now = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S +07")
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, pnl_thb)
-                VALUES (%s, %s, %s, %s, %s, %s)
+                INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, pnl_thb, skip_reason)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (bkk_now, action, market_mood, technique_used, reasoning_human, round(pnl_thb, 2) if pnl_thb is not None else None),
+                (
+                    bkk_now,
+                    action,
+                    market_mood,
+                    technique_used,
+                    reasoning_human,
+                    round(pnl_thb, 2) if pnl_thb is not None else None,
+                    skip_reason,
+                ),
             )
             conn.commit()
 
@@ -538,6 +614,146 @@ class PostgresStorage:
                 (clean,),
             )
             conn.commit()
+
+    def get_schedule_settings(self) -> tuple[float, datetime | None]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT next_run_interval_hours, next_run_at FROM bot_settings WHERE key = 'active_runner'"
+            )
+            row = cur.fetchone()
+            if not row:
+                return 4.0, None
+            interval = float(row["next_run_interval_hours"]) if row.get("next_run_interval_hours") is not None else 4.0
+            return interval, _parse_dt(row.get("next_run_at"))
+
+    def set_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO bot_settings (key, value, next_run_interval_hours, next_run_at, updated_at)
+                VALUES ('active_runner', 'server', %s, %s, NOW())
+                ON CONFLICT (key) DO UPDATE SET
+                    next_run_interval_hours = EXCLUDED.next_run_interval_hours,
+                    next_run_at = EXCLUDED.next_run_at,
+                    updated_at = NOW()
+                """,
+                (round(float(interval_hours), 4), next_run_at),
+            )
+            conn.commit()
+
+    def add_manual_action_log(
+        self,
+        action_type: str,
+        symbol: str | None = None,
+        price: float | None = None,
+        amount_thb: float | None = None,
+        stop_loss_price: float | None = None,
+        old_interval_hours: float | None = None,
+        new_interval_hours: float | None = None,
+        reason: str | None = None,
+        reason_status: str = "PENDING",
+    ) -> int:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO manual_action_logs (
+                    action_type, symbol, price, amount_thb, stop_loss_price,
+                    old_interval_hours, new_interval_hours, reason, reason_status
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (
+                    action_type,
+                    symbol,
+                    price,
+                    round(amount_thb, 2) if amount_thb is not None else None,
+                    stop_loss_price,
+                    old_interval_hours,
+                    new_interval_hours,
+                    reason,
+                    reason_status,
+                ),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return int(row["id"])
+
+    def update_manual_action_reason(self, log_id: int, reason: str) -> None:
+        clean = reason.strip()
+        if not clean:
+            raise ValueError("Reason cannot be empty.")
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "UPDATE manual_action_logs SET reason = %s, reason_status = 'COMPLETED' WHERE id = %s",
+                (clean, log_id),
+            )
+            conn.commit()
+
+    def get_pending_manual_actions(self) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT * FROM manual_action_logs
+                WHERE reason IS NULL OR reason_status = 'PENDING'
+                ORDER BY created_at DESC, id DESC
+                """
+            )
+            return list(cur.fetchall())
+
+    def get_manual_actions_since(self, since: datetime) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM manual_action_logs WHERE created_at >= %s ORDER BY created_at DESC, id DESC",
+                (since,),
+            )
+            return list(cur.fetchall())
+
+    def get_trades_since(self, since: datetime) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM trades WHERE opened_at >= %s ORDER BY opened_at DESC, id DESC",
+                (since,),
+            )
+            return list(cur.fetchall())
+
+    def get_decision_logs_since(self, since: datetime) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT * FROM decision_logs WHERE created_at >= %s ORDER BY created_at DESC, id DESC",
+                (since,),
+            )
+            return list(cur.fetchall())
+
+    def save_weekly_review(
+        self,
+        week_start: datetime,
+        week_end: datetime,
+        summary_text: str,
+        balance_findings: str,
+        total_manual_actions: int,
+        excluded_test_count: int,
+    ) -> int:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO weekly_reviews (
+                    week_start, week_end, summary_text, balance_findings,
+                    total_manual_actions, excluded_test_count
+                )
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (week_start, week_end, summary_text, balance_findings, total_manual_actions, excluded_test_count),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return int(row["id"])
+
+    def get_weekly_reviews(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM weekly_reviews ORDER BY created_at DESC, id DESC LIMIT %s", (limit,))
+            return list(cur.fetchall())
 
     def cleanup_old_hold_logs(self, days: int = 60) -> int:
         with self._conn() as conn, conn.cursor() as cur:
@@ -662,18 +878,53 @@ class SQLiteStorage:
                 technique_used TEXT NOT NULL DEFAULT '',
                 reasoning_human TEXT NOT NULL DEFAULT '',
                 pnl_thb REAL,
+                skip_reason TEXT,
                 created_at TEXT NOT NULL
             );
             CREATE TABLE IF NOT EXISTS bot_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
+                next_run_interval_hours REAL NOT NULL DEFAULT 4,
+                next_run_at TEXT,
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS manual_action_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action_type TEXT NOT NULL,
+                symbol TEXT,
+                price REAL,
+                amount_thb REAL,
+                stop_loss_price REAL,
+                old_interval_hours REAL,
+                new_interval_hours REAL,
+                reason TEXT,
+                reason_status TEXT NOT NULL DEFAULT 'PENDING',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS weekly_reviews (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                week_start TEXT NOT NULL,
+                week_end TEXT NOT NULL,
+                summary_text TEXT NOT NULL,
+                balance_findings TEXT NOT NULL DEFAULT '',
+                total_manual_actions INTEGER NOT NULL DEFAULT 0,
+                excluded_test_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
             );
             """
         )
+        # Safe migrations for existing SQLite databases
+        dl_cols = {r[1] for r in cur.execute("PRAGMA table_info(decision_logs)").fetchall()}
+        if "skip_reason" not in dl_cols:
+            cur.execute("ALTER TABLE decision_logs ADD COLUMN skip_reason TEXT")
+        bs_cols = {r[1] for r in cur.execute("PRAGMA table_info(bot_settings)").fetchall()}
+        if "next_run_interval_hours" not in bs_cols:
+            cur.execute("ALTER TABLE bot_settings ADD COLUMN next_run_interval_hours REAL NOT NULL DEFAULT 4")
+        if "next_run_at" not in bs_cols:
+            cur.execute("ALTER TABLE bot_settings ADD COLUMN next_run_at TEXT")
         now = datetime.now(timezone.utc).isoformat()
         cur.execute(
-            "INSERT OR IGNORE INTO bot_settings (key, value, updated_at) VALUES ('active_runner', 'server', ?)",
+            "INSERT OR IGNORE INTO bot_settings (key, value, next_run_interval_hours, updated_at) VALUES ('active_runner', 'server', 4, ?)",
             (now,),
         )
         if cur.execute("SELECT COUNT(*) FROM agents").fetchone()[0] == 0:
@@ -836,6 +1087,13 @@ class SQLiteStorage:
         row = self._conn.execute("SELECT * FROM trades WHERE id = ?", (trade_id,)).fetchone()
         return self._row_to_trade(row)
 
+    def update_trade_stop_loss(self, trade_id: int, stop_loss_pct: float) -> None:
+        self._conn.execute(
+            "UPDATE trades SET stop_loss_pct = ? WHERE id = ? AND status = 'OPEN'",
+            (round(stop_loss_pct, 3), trade_id),
+        )
+        self._conn.commit()
+
     def get_monthly_realized_pnl(self, year: int, month: int) -> float:
         prefix = f"{year:04d}-{month:02d}-"
         row = self._conn.execute(
@@ -891,14 +1149,15 @@ class SQLiteStorage:
         technique_used: str,
         reasoning_human: str,
         pnl_thb: float | None = None,
+        skip_reason: str | None = None,
     ) -> None:
         from datetime import timedelta
         now_utc = datetime.now(timezone.utc)
         bkk_now = now_utc.astimezone(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M:%S +07")
         self._conn.execute(
             """
-            INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, pnl_thb, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO decision_logs (timestamp, action, market_mood, technique_used, reasoning_human, pnl_thb, skip_reason, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 bkk_now,
@@ -907,6 +1166,7 @@ class SQLiteStorage:
                 technique_used,
                 reasoning_human,
                 round(pnl_thb, 2) if pnl_thb is not None else None,
+                skip_reason,
                 now_utc.isoformat(),
             ),
         )
@@ -938,6 +1198,150 @@ class SQLiteStorage:
             (clean, now),
         )
         self._conn.commit()
+
+    def get_schedule_settings(self) -> tuple[float, datetime | None]:
+        row = self._conn.execute(
+            "SELECT next_run_interval_hours, next_run_at FROM bot_settings WHERE key = 'active_runner'"
+        ).fetchone()
+        if not row:
+            return 4.0, None
+        interval = float(row["next_run_interval_hours"]) if row["next_run_interval_hours"] is not None else 4.0
+        return interval, _parse_dt(row["next_run_at"])
+
+    def set_schedule_settings(self, interval_hours: float, next_run_at: datetime | None) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        next_str = next_run_at.astimezone(timezone.utc).isoformat() if next_run_at else None
+        self._conn.execute(
+            """
+            INSERT INTO bot_settings (key, value, next_run_interval_hours, next_run_at, updated_at)
+            VALUES ('active_runner', 'server', ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                next_run_interval_hours = excluded.next_run_interval_hours,
+                next_run_at = excluded.next_run_at,
+                updated_at = excluded.updated_at
+            """,
+            (round(float(interval_hours), 4), next_str, now),
+        )
+        self._conn.commit()
+
+    def add_manual_action_log(
+        self,
+        action_type: str,
+        symbol: str | None = None,
+        price: float | None = None,
+        amount_thb: float | None = None,
+        stop_loss_price: float | None = None,
+        old_interval_hours: float | None = None,
+        new_interval_hours: float | None = None,
+        reason: str | None = None,
+        reason_status: str = "PENDING",
+    ) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        cur = self._conn.execute(
+            """
+            INSERT INTO manual_action_logs (
+                action_type, symbol, price, amount_thb, stop_loss_price,
+                old_interval_hours, new_interval_hours, reason, reason_status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                action_type,
+                symbol,
+                price,
+                round(amount_thb, 2) if amount_thb is not None else None,
+                stop_loss_price,
+                old_interval_hours,
+                new_interval_hours,
+                reason,
+                reason_status,
+                now,
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def update_manual_action_reason(self, log_id: int, reason: str) -> None:
+        clean = reason.strip()
+        if not clean:
+            raise ValueError("Reason cannot be empty.")
+        self._conn.execute(
+            "UPDATE manual_action_logs SET reason = ?, reason_status = 'COMPLETED' WHERE id = ?",
+            (clean, log_id),
+        )
+        self._conn.commit()
+
+    def get_pending_manual_actions(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT * FROM manual_action_logs
+            WHERE reason IS NULL OR reason_status = 'PENDING'
+            ORDER BY id DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_manual_actions_since(self, since: datetime) -> list[dict[str, Any]]:
+        since_str = since.astimezone(timezone.utc).isoformat()
+        rows = self._conn.execute(
+            "SELECT * FROM manual_action_logs WHERE created_at >= ? ORDER BY id DESC",
+            (since_str,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_trades_since(self, since: datetime) -> list[dict[str, Any]]:
+        since_str = since.astimezone(timezone.utc).isoformat()
+        rows = self._conn.execute(
+            "SELECT * FROM trades WHERE opened_at >= ? ORDER BY id DESC",
+            (since_str,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_decision_logs_since(self, since: datetime) -> list[dict[str, Any]]:
+        since_str = since.astimezone(timezone.utc).isoformat()
+        rows = self._conn.execute(
+            "SELECT * FROM decision_logs WHERE created_at >= ? ORDER BY id DESC",
+            (since_str,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def save_weekly_review(
+        self,
+        week_start: datetime,
+        week_end: datetime,
+        summary_text: str,
+        balance_findings: str,
+        total_manual_actions: int,
+        excluded_test_count: int,
+    ) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        cur = self._conn.execute(
+            """
+            INSERT INTO weekly_reviews (
+                week_start, week_end, summary_text, balance_findings,
+                total_manual_actions, excluded_test_count, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                week_start.astimezone(timezone.utc).isoformat(),
+                week_end.astimezone(timezone.utc).isoformat(),
+                summary_text,
+                balance_findings,
+                total_manual_actions,
+                excluded_test_count,
+                now,
+            ),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid or 0)
+
+    def get_weekly_reviews(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM weekly_reviews ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def cleanup_old_hold_logs(self, days: int = 60) -> int:
         from datetime import timedelta

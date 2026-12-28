@@ -84,7 +84,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Self-Improving Multi-Agent Paper Trading System")
     parser.add_argument(
         "command",
-        choices=["run", "once", "check-tpsl", "daily-report", "consolidate"],
+        choices=["run", "once", "check-tpsl", "daily-report", "consolidate", "weekly-review"],
         help="Action to execute",
     )
     parser.add_argument("--mock", action="store_true", help="Force Mock/Dry-run mode without external APIs")
@@ -105,6 +105,18 @@ def main() -> int:
     active_runner = orchestrator.storage.get_active_runner()
     if active_runner != runner_mode:
         msg = f"Skipped: active_runner is {active_runner}"
+        skip_reason = f"active_runner ไม่ตรงกับฝั่งที่รัน (active_runner={active_runner}, runner={runner_mode})"
+        try:
+            orchestrator.storage.add_decision_log(
+                action="ข้ามการเรียก AI (RUNNER)",
+                market_mood="-",
+                technique_used="Dual-Mode Runner Guard",
+                reasoning_human=skip_reason,
+                pnl_thb=None,
+                skip_reason=skip_reason,
+            )
+        except Exception as exc:
+            logging.warning("Failed to write runner skip_reason to decision_logs: %s", exc)
         logging.info("%s (current runner=%s). Exiting cleanly.", msg, runner_mode)
         print(msg)
         return 0
@@ -121,6 +133,15 @@ def main() -> int:
         print(orchestrator.daily_line_summary_job())
     elif args.command == "consolidate":
         print(orchestrator.weekly_skill_consolidation_job())
+    elif args.command == "weekly-review":
+        from weekly_review import run_weekly_review
+        res = run_weekly_review(
+            storage=orchestrator.storage,
+            api_key=settings.gemini_api_key,
+            model=settings.gemini_model,
+            dry_run=settings.dry_run,
+        )
+        print(res["summary_text"])
 
     return 0
 
