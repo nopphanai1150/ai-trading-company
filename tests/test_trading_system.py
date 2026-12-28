@@ -441,3 +441,57 @@ def test_pandas_utc_datetime64_handling():
     monthly = df[(closed_dt.dt.year == 2026) & (closed_dt.dt.month == 12)]
     assert len(monthly) == 1
     assert float(monthly["pnl_thb"].sum()) == 15.5
+
+
+def test_scheduler_logs_and_cron_api(tmp_path, monkeypatch):
+    from api.cron.run_bot import execute_cron_request
+
+    db_file = str(tmp_path / "test_cron.db")
+    monkeypatch.setenv("USE_SQLITE", "true")
+    monkeypatch.setenv("SQLITE_PATH", db_file)
+    monkeypatch.setenv("DATABASE_URL", "")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("CRON_SECRET", "super-secret-test-token")
+
+    # 1. Unauthorized without valid Bearer token
+    code, body = execute_cron_request(headers={"Authorization": "Bearer wrong"}, force_mock=True, force_sqlite=True)
+    assert code == 401
+    assert body["status"] == "ERROR"
+
+    # 2. Skipped when active_runner != 'server'
+    storage = SQLiteStorage(db_path=db_file, initial_capital_thb=1000.0)
+    storage.set_active_runner("local")
+    code, body = execute_cron_request(
+        headers={"Authorization": "Bearer super-secret-test-token"},
+        force_mock=True,
+        force_sqlite=True,
+    )
+    assert code == 200
+    assert body["status"] == "SKIPPED"
+    logs = storage.get_scheduler_logs(limit=5)
+    assert len(logs) == 1
+    assert logs[0]["status"] == "SKIPPED"
+
+    # 3. Skipped when next_run_at is in the future
+    storage.set_active_runner("server")
+    storage.set_schedule_settings(4.0, datetime.now(timezone.utc) + timedelta(hours=2))
+    code, body = execute_cron_request(
+        headers={"Authorization": "Bearer super-secret-test-token"},
+        force_mock=True,
+        force_sqlite=True,
+    )
+    assert code == 200
+    assert body["status"] == "SKIPPED"
+
+    # 4. Success when ready to run
+    storage.set_schedule_settings(4.0, datetime.now(timezone.utc) - timedelta(minutes=5))
+    code, body = execute_cron_request(
+        headers={"Authorization": "Bearer super-secret-test-token"},
+        force_mock=True,
+        force_sqlite=True,
+    )
+    assert code == 200
+    assert body["status"] in ("SUCCESS", "SKIPPED")
+    logs = storage.get_scheduler_logs(limit=5)
+    assert len(logs) == 3
+    assert logs[0]["finished_at"] is not None

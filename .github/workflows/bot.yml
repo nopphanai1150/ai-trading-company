@@ -1,9 +1,7 @@
 name: AI Trading Bot (Serverless)
 
 on:
-  schedule:
-    - cron: '0 * * * *'  # Run every 1 hour
-  workflow_dispatch:       # Allow manual test run from GitHub Actions tab
+  workflow_dispatch:       # Manual test run only (scheduled runs migrated to /api/cron/run_bot)
 
 jobs:
   trade:

@@ -75,6 +75,9 @@ class StorageBackend(Protocol):
         excluded_test_count: int,
     ) -> int: ...
     def get_weekly_reviews(self, limit: int = 10) -> list[dict[str, Any]]: ...
+    def create_scheduler_log(self, job_name: str, status: str = "RUNNING", message: str | None = None, error_detail: str | None = None) -> int: ...
+    def finish_scheduler_log(self, log_id: int, status: str, message: str | None = None, error_detail: str | None = None) -> None: ...
+    def get_scheduler_logs(self, limit: int = 20) -> list[dict[str, Any]]: ...
     def cleanup_old_hold_logs(self, days: int = 60) -> int: ...
 
 
@@ -286,6 +289,15 @@ class PostgresStorage:
                     total_manual_actions INT NOT NULL DEFAULT 0,
                     excluded_test_count INT NOT NULL DEFAULT 0,
                     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
+                );
+                CREATE TABLE IF NOT EXISTS scheduler_logs (
+                    id SERIAL PRIMARY KEY,
+                    job_name TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    started_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                    finished_at TIMESTAMP WITH TIME ZONE,
+                    message TEXT,
+                    error_detail TEXT
                 );
                 ALTER TABLE decision_logs ADD COLUMN IF NOT EXISTS skip_reason TEXT;
                 ALTER TABLE bot_settings ADD COLUMN IF NOT EXISTS next_run_interval_hours NUMERIC NOT NULL DEFAULT 4;
@@ -759,6 +771,49 @@ class PostgresStorage:
             cur.execute("SELECT * FROM weekly_reviews ORDER BY created_at DESC, id DESC LIMIT %s", (limit,))
             return list(cur.fetchall())
 
+    def create_scheduler_log(
+        self,
+        job_name: str,
+        status: str = "RUNNING",
+        message: str | None = None,
+        error_detail: str | None = None,
+    ) -> int:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO scheduler_logs (job_name, status, started_at, message, error_detail)
+                VALUES (%s, %s, NOW(), %s, %s)
+                RETURNING id
+                """,
+                (job_name, status, message, error_detail),
+            )
+            row = cur.fetchone()
+            conn.commit()
+            return int(row["id"])
+
+    def finish_scheduler_log(
+        self,
+        log_id: int,
+        status: str,
+        message: str | None = None,
+        error_detail: str | None = None,
+    ) -> None:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE scheduler_logs
+                SET status = %s, finished_at = NOW(), message = %s, error_detail = %s
+                WHERE id = %s
+                """,
+                (status, message, error_detail, log_id),
+            )
+            conn.commit()
+
+    def get_scheduler_logs(self, limit: int = 20) -> list[dict[str, Any]]:
+        with self._conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT * FROM scheduler_logs ORDER BY started_at DESC, id DESC LIMIT %s", (limit,))
+            return list(cur.fetchall())
+
     def cleanup_old_hold_logs(self, days: int = 60) -> int:
         with self._conn() as conn, conn.cursor() as cur:
             cur.execute(
@@ -914,6 +969,15 @@ class SQLiteStorage:
                 total_manual_actions INTEGER NOT NULL DEFAULT 0,
                 excluded_test_count INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS scheduler_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                message TEXT,
+                error_detail TEXT
             );
             """
         )
@@ -1346,6 +1410,49 @@ class SQLiteStorage:
     def get_weekly_reviews(self, limit: int = 10) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             "SELECT * FROM weekly_reviews ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def create_scheduler_log(
+        self,
+        job_name: str,
+        status: str = "RUNNING",
+        message: str | None = None,
+        error_detail: str | None = None,
+    ) -> int:
+        now = datetime.now(timezone.utc).isoformat()
+        cur = self._conn.execute(
+            """
+            INSERT INTO scheduler_logs (job_name, status, started_at, message, error_detail)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (job_name, status, now, message, error_detail),
+        )
+        self._conn.commit()
+        return int(cur.lastrowid)
+
+    def finish_scheduler_log(
+        self,
+        log_id: int,
+        status: str,
+        message: str | None = None,
+        error_detail: str | None = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        self._conn.execute(
+            """
+            UPDATE scheduler_logs
+            SET status = ?, finished_at = ?, message = ?, error_detail = ?
+            WHERE id = ?
+            """,
+            (status, now, message, error_detail, log_id),
+        )
+        self._conn.commit()
+
+    def get_scheduler_logs(self, limit: int = 20) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM scheduler_logs ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
         return [dict(r) for r in rows]

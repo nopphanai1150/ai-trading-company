@@ -368,6 +368,10 @@ def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
                 weekly_reviews = pd.read_sql_query("SELECT * FROM weekly_reviews ORDER BY id DESC LIMIT 5", raw_conn)
             except Exception:
                 weekly_reviews = pd.DataFrame()
+            try:
+                scheduler_logs = pd.read_sql_query("SELECT * FROM scheduler_logs ORDER BY id DESC LIMIT 20", raw_conn)
+            except Exception:
+                scheduler_logs = pd.DataFrame()
         return {
             "agents": agents,
             "strategies": strategies,
@@ -376,6 +380,7 @@ def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
             "journal": journal,
             "manual_logs": manual_logs,
             "weekly_reviews": weekly_reviews,
+            "scheduler_logs": scheduler_logs,
         }
 
     with _connect_readonly(db_path) as conn:
@@ -395,6 +400,10 @@ def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
             weekly_reviews = pd.read_sql_query("SELECT * FROM weekly_reviews ORDER BY id DESC LIMIT 5", conn)
         except Exception:
             weekly_reviews = pd.DataFrame()
+        try:
+            scheduler_logs = pd.read_sql_query("SELECT * FROM scheduler_logs ORDER BY id DESC LIMIT 20", conn)
+        except Exception:
+            scheduler_logs = pd.DataFrame()
     return {
         "agents": agents,
         "strategies": strategies,
@@ -403,6 +412,7 @@ def _load_data(db_path: str, database_url: str = "") -> dict[str, pd.DataFrame]:
         "journal": journal,
         "manual_logs": manual_logs,
         "weekly_reviews": weekly_reviews,
+        "scheduler_logs": scheduler_logs,
     }
 
 
@@ -922,6 +932,38 @@ def _badge_class(status: str) -> str:
     }.get(status, "badge-testing")
 
 
+def _render_scheduler_logs_panel(scheduler_logs_df: pd.DataFrame) -> None:
+    st.markdown('<div class="section-title">🕒 ประวัติการทำงานของ Scheduler (scheduler_logs)</div>', unsafe_allow_html=True)
+    if scheduler_logs_df.empty:
+        st.info("ยังไม่มีประวัติการทำงานของ Scheduler (จะเริ่มบันทึกเมื่อมีการเรียก /api/cron/run_bot)")
+        return
+
+    status_badge_map = {
+        "RUNNING": "⏳ RUNNING",
+        "SUCCESS": "✅ SUCCESS",
+        "SKIPPED": "⏭️ SKIPPED",
+        "ERROR": "❌ ERROR",
+    }
+    rows: list[dict[str, str]] = []
+    for _, row in scheduler_logs_df.head(15).iterrows():
+        raw_status = str(row.get("status") or "-").upper()
+        msg = str(row.get("message") or "-")
+        err = row.get("error_detail")
+        if err is not None and pd.notna(err) and str(err).strip():
+            first_line = str(err).strip().splitlines()[-1][:120]
+            msg = f"{msg} ({first_line})"
+        rows.append(
+            {
+                "งาน": str(row.get("job_name") or "run_bot"),
+                "สถานะ": status_badge_map.get(raw_status, raw_status),
+                "เริ่ม": _to_thai_time(row.get("started_at")),
+                "จบ": _to_thai_time(row.get("finished_at")) if pd.notna(row.get("finished_at")) else "-",
+                "ผลลัพธ์": msg[:180],
+            }
+        )
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
 def _render_dashboard(
     db_path: str,
     database_url: str = "",
@@ -944,6 +986,7 @@ def _render_dashboard(
     lessons_df = data["lessons"]
     journal_df = data["journal"]
     weekly_reviews_df = data.get("weekly_reviews", pd.DataFrame())
+    scheduler_logs_df = data.get("scheduler_logs", pd.DataFrame())
 
     # Agent stats
     if not agents_df.empty:
@@ -1127,15 +1170,16 @@ def _render_dashboard(
                 cls_name = "journal-hold"
 
             when_th = _to_thai_time(entry.get("created_at") or entry.get("timestamp"))
-            mood = html.escape(str(entry.get("market_mood") or "-"))
-            tech = html.escape(str(entry.get("technique_used") or "-"))
-            reason = html.escape(str(entry.get("reasoning_human") or "-"))
+            mood = html.escape(str(entry.get("market_mood") or "-")).replace("\r\n", "<br>").replace("\n", "<br>")
+            tech = html.escape(str(entry.get("technique_used") or "-")).replace("\r\n", "<br>").replace("\n", "<br>")
+            reason = html.escape(str(entry.get("reasoning_human") or "-")).replace("\r\n", "<br>").replace("\n", "<br>")
             skip_reason_raw = entry.get("skip_reason")
             skip_html = ""
             if skip_reason_raw is not None and pd.notna(skip_reason_raw) and str(skip_reason_raw).strip():
+                safe_skip = html.escape(str(skip_reason_raw)).replace("\r\n", "<br>").replace("\n", "<br>")
                 skip_html = (
                     f'<div class="journal-meta" style="color:#FBBF24;">'
-                    f'⏭️ <b>เหตุผลที่ข้าม/ไม่เทรด:</b> {html.escape(str(skip_reason_raw))}</div>'
+                    f'⏭️ <b>เหตุผลที่ข้าม/ไม่เทรด:</b> {safe_skip}</div>'
                 )
             pnl_val = entry.get("pnl_thb")
             pnl_html = ""
@@ -1159,6 +1203,9 @@ def _render_dashboard(
 
     # 5.5 Weekly Self-Improvement Review
     _render_weekly_review_panel(db_path, database_url, weekly_reviews_df)
+
+    # 5.6 Scheduler Logs
+    _render_scheduler_logs_panel(scheduler_logs_df)
 
     # 6. Failure Lessons
     st.markdown('<div class="section-title">📕 บทเรียนที่ AI จำไว้</div>', unsafe_allow_html=True)

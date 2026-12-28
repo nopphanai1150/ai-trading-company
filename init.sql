@@ -104,6 +104,16 @@ CREATE TABLE IF NOT EXISTS weekly_reviews (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
 
+CREATE TABLE IF NOT EXISTS scheduler_logs (
+    id SERIAL PRIMARY KEY,
+    job_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    started_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    finished_at TIMESTAMP WITH TIME ZONE,
+    message TEXT,
+    error_detail TEXT
+);
+
 INSERT INTO bot_settings (key, value, next_run_interval_hours)
 VALUES ('active_runner', 'server', 4)
 ON CONFLICT (key) DO NOTHING;
